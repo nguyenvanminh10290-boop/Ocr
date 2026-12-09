@@ -44,6 +44,7 @@ object SubtitleCuesJsonCodec {
                 put("startMs", cue.startMs)
                 put("endMs", cue.endMs)
                 put("text", cue.text)
+                put("translatedText", cue.translatedText)
             }
             arr.put(obj)
         }
@@ -63,7 +64,8 @@ object SubtitleCuesJsonCodec {
                             index = obj.optInt("index", i + 1),
                             startMs = obj.optLong("startMs", 0L),
                             endMs = obj.optLong("endMs", 0L),
-                            text = obj.optString("text", "")
+                            text = obj.optString("text", ""),
+                            translatedText = obj.optString("translatedText", "")
                         )
                     )
                 }

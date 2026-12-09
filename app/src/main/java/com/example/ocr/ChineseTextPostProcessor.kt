@@ -281,7 +281,10 @@ object SrtFormatter {
         }
     }
 
-    fun toSrt(cues: List<SubtitleCue>): String {
+    fun toSrt(
+        cues: List<SubtitleCue>,
+        mode: com.example.model.SrtExportMode = com.example.model.SrtExportMode.CHINESE_ONLY
+    ): String {
         if (cues.isEmpty()) return ""
         return cues
             .sortedBy { it.startMs }
@@ -289,7 +292,16 @@ object SrtFormatter {
                 val num = idx + 1
                 val start = formatTimecode(cue.startMs)
                 val end = formatTimecode(cue.endMs.coerceAtLeast(cue.startMs + 100L))
-                "$num\n$start --> $end\n${cue.text.trim()}"
+                val zh = cue.text.trim()
+                val vi = cue.translatedText.trim()
+                val body = when (mode) {
+                    com.example.model.SrtExportMode.CHINESE_ONLY -> zh
+                    com.example.model.SrtExportMode.VIETNAMESE_ONLY -> vi.ifBlank { zh }
+                    com.example.model.SrtExportMode.BILINGUAL -> {
+                        if (vi.isNotBlank()) "$vi\n$zh" else zh
+                    }
+                }
+                "$num\n$start --> $end\n$body"
             }
             .joinToString("\n\n") + "\n"
     }

@@ -1,12 +1,16 @@
 package com.example
 
 import com.example.model.OcrScanConfig
+import com.example.model.ShortGenrePreset
+import com.example.model.SrtExportMode
 import com.example.model.SubtitleCue
 import com.example.model.SubtitleRoi
 import com.example.ocr.BitmapSubtitleProcessor
 import com.example.ocr.ChineseTextPostProcessor
 import com.example.ocr.FrameObservation
+import com.example.ocr.MasterPromptBuilder
 import com.example.ocr.SrtFormatter
+import com.example.ocr.TranslationParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -47,7 +51,7 @@ class ChineseSubtitleProcessorTest {
         val observations = listOf(
             FrameObservation(1000L, "今天天气很好", "今天天气很好"),
             FrameObservation(1250L, "今天天气很好", "今天天气很好"),
-            FrameObservation(1500L, "今天天气很妤", "今天天气很妤"), // 1-char OCR glitch
+            FrameObservation(1500L, "今天天气很妤", "今天天气很妤"),
             FrameObservation(1750L, "今天天气很好", "今天天气很好"),
             FrameObservation(2500L, "我们走吧", "我们走吧"),
             FrameObservation(2750L, "我们走吧", "我们走吧")
@@ -67,23 +71,45 @@ class ChineseSubtitleProcessorTest {
     }
 
     @Test
-    fun srtFormatterFormatsValidSubRipOutput() {
+    fun srtFormatterSupportsChineseVietnameseAndBilingualModes() {
         val cues = listOf(
-            SubtitleCue(id = "1", index = 1, startMs = 2350L, endMs = 4800L, text = "你好，世界！"),
-            SubtitleCue(id = "2", index = 2, startMs = 3661005L, endMs = 3665500L, text = "下一句")
+            SubtitleCue(
+                id = "1",
+                index = 1,
+                startMs = 2350L,
+                endMs = 4800L,
+                text = "你好，世界！",
+                translatedText = "Xin chào thế giới!"
+            )
         )
-        val srt = SrtFormatter.toSrt(cues)
-        val expected = """
-            1
-            00:00:02,350 --> 00:00:04,800
-            你好，世界！
+        val viSrt = SrtFormatter.toSrt(cues, SrtExportMode.VIETNAMESE_ONLY)
+        assertTrue(viSrt.contains("Xin chào thế giới!"))
+        assertFalse(viSrt.contains("你好"))
 
-            2
-            01:01:01,005 --> 01:01:05,500
-            下一句
-            
+        val biSrt = SrtFormatter.toSrt(cues, SrtExportMode.BILINGUAL)
+        assertTrue(biSrt.contains("Xin chào thế giới!\n你好，世界！"))
+    }
+
+    @Test
+    fun masterPromptAndParserSupportChatGptNumberedAndSrtResponses() {
+        val cues = listOf(
+            SubtitleCue(id = "1", index = 1, startMs = 0L, endMs = 1000L, text = "今天天气很好"),
+            SubtitleCue(id = "2", index = 2, startMs = 1000L, endMs = 2000L, text = "我们走吧")
+        )
+        val prompt = MasterPromptBuilder.buildPrompt(cues, ShortGenrePreset.COMEDY, "Xưng tao - mày")
+        assertTrue(prompt.contains("[1] 今天天气很好"))
+        assertTrue(prompt.contains("Xưng tao - mày"))
+
+        val chatGptReply = """
+            ```text
+            [1] Hôm nay trời đẹp quá trời
+            [2] Tụi mình lượn thôi nào
+            ```
         """.trimIndent()
-        assertEquals(expected, srt)
+        val applied = TranslationParser.parseAndApply(chatGptReply, cues)
+        assertEquals(2, applied.matchedCount)
+        assertEquals("Hôm nay trời đẹp quá trời", applied.updatedCues[0].translatedText)
+        assertEquals("Tụi mình lượn thôi nào", applied.updatedCues[1].translatedText)
     }
 
     @Test

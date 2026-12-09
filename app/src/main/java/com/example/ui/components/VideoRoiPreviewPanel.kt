@@ -241,6 +241,7 @@ fun VideoRoiPreviewPanel(
 
                     // Live SRT playback preview pill when a cue is active
                     if (activeCue != null) {
+                        val previewLine = activeCue.translatedText.ifBlank { activeCue.text }
                         Surface(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
@@ -249,7 +250,7 @@ fun VideoRoiPreviewPanel(
                             color = Color(0xCC0D0F14)
                         ) {
                             Text(
-                                text = activeCue.text,
+                                text = previewLine,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = JadeSecondary,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),

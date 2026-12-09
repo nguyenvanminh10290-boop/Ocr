@@ -174,11 +174,24 @@ fun SubtitleCueCard(
                 }
             }
 
-            Text(
-                text = cue.text,
-                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                color = TextPrimary
-            )
+            if (cue.translatedText.isNotBlank()) {
+                Text(
+                    text = cue.translatedText,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = TextPrimary
+                )
+                Text(
+                    text = cue.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted
+                )
+            } else {
+                Text(
+                    text = cue.text,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    color = TextPrimary
+                )
+            }
         }
     }
 }
@@ -187,9 +200,10 @@ fun SubtitleCueCard(
 fun CueEditDialog(
     cue: SubtitleCue,
     onDismiss: () -> Unit,
-    onSave: (newText: String, newStartMs: Long, newEndMs: Long) -> Unit
+    onSave: (newText: String, newTranslatedText: String, newStartMs: Long, newEndMs: Long) -> Unit
 ) {
     var text by remember(cue.id) { mutableStateOf(cue.text) }
+    var translatedText by remember(cue.id) { mutableStateOf(cue.translatedText) }
     var startMs by remember(cue.id) { mutableLongStateOf(cue.startMs) }
     var endMs by remember(cue.id) { mutableLongStateOf(cue.endMs) }
 
@@ -206,11 +220,22 @@ fun CueEditDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text("Nội dung phụ đề tiếng Trung") },
+                    value = translatedText,
+                    onValueChange = { translatedText = it },
+                    label = { Text("Bản dịch tiếng Việt") },
                     minLines = 2,
                     maxLines = 4,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_cue_vi_text_field")
+                )
+
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Nội dung gốc tiếng Trung") },
+                    minLines = 1,
+                    maxLines = 3,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("edit_cue_text_field")
@@ -235,7 +260,7 @@ fun CueEditDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(text, startMs, endMs) },
+                onClick = { onSave(text, translatedText, startMs, endMs) },
                 colors = ButtonDefaults.buttonColors(containerColor = AmberPrimary),
                 modifier = Modifier.testTag("save_cue_edit_button")
             ) {

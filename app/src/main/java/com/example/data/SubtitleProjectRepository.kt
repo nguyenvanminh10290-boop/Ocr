@@ -110,10 +110,11 @@ class SubtitleProjectRepository(
     suspend fun writeSrtToUri(
         context: Context,
         destinationUri: Uri,
-        cues: List<SubtitleCue>
+        cues: List<SubtitleCue>,
+        mode: com.example.model.SrtExportMode = com.example.model.SrtExportMode.CHINESE_ONLY
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            val content = SrtFormatter.toSrt(cues)
+            val content = SrtFormatter.toSrt(cues, mode)
             context.contentResolver.openOutputStream(destinationUri, "wt")?.use { out ->
                 out.write(content.toByteArray(Charsets.UTF_8))
                 out.flush()
@@ -125,7 +126,8 @@ class SubtitleProjectRepository(
     suspend fun createShareableSrtUri(
         context: Context,
         baseFileName: String,
-        cues: List<SubtitleCue>
+        cues: List<SubtitleCue>,
+        mode: com.example.model.SrtExportMode = com.example.model.SrtExportMode.CHINESE_ONLY
     ): Result<Uri> = withContext(Dispatchers.IO) {
         runCatching {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
@@ -133,8 +135,8 @@ class SubtitleProjectRepository(
                 .substringBeforeLast('.')
                 .replace(Regex("[^a-zA-Z0-9_\\-\\p{L}]"), "_")
                 .ifBlank { "phude_tieng_trung" }
-            val file = File(exportDir, "${safeName}_zh.srt")
-            file.writeText(SrtFormatter.toSrt(cues), Charsets.UTF_8)
+            val file = File(exportDir, "${safeName}${mode.fileSuffix}.srt")
+            file.writeText(SrtFormatter.toSrt(cues, mode), Charsets.UTF_8)
             FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",

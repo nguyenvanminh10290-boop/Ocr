@@ -98,11 +98,14 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.model.OcrScanConfig
 import com.example.model.ScanProgress
+import com.example.model.SrtExportMode
 import com.example.model.SubtitleCue
 import com.example.ocr.SrtFormatter
+import com.example.ui.components.ChatGptWebAutomationDialog
 import com.example.ui.components.CueEditDialog
 import com.example.ui.components.ProjectsHistoryScreen
 import com.example.ui.components.SubtitleCueCard
+import com.example.ui.components.TranslateMasterPromptSheet
 import com.example.ui.components.VideoRoiPreviewPanel
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberLight
@@ -130,6 +133,8 @@ fun HanSubApp(
     val clipboardManager = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     var editingCue by remember { mutableStateOf<SubtitleCue?>(null) }
+    var showTranslateSheet by remember { mutableStateOf(false) }
+    var activeWebViewPrompt by remember { mutableStateOf<String?>(null) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -391,6 +396,7 @@ fun HanSubApp(
                                 activeCue = activeCue,
                                 viewModel = viewModel,
                                 onEditCue = { editingCue = it },
+                                onOpenTranslate = { showTranslateSheet = true },
                                 onExportSrt = triggerSrtExport,
                                 onShareSrt = triggerSrtShare,
                                 onCopySrt = triggerSrtCopy,
@@ -402,6 +408,7 @@ fun HanSubApp(
                                 activeCue = activeCue,
                                 viewModel = viewModel,
                                 onEditCue = { editingCue = it },
+                                onOpenTranslate = { showTranslateSheet = true },
                                 onExportSrt = triggerSrtExport,
                                 onShareSrt = triggerSrtShare,
                                 onCopySrt = triggerSrtCopy,
@@ -418,10 +425,41 @@ fun HanSubApp(
         CueEditDialog(
             cue = cue,
             onDismiss = { editingCue = null },
-            onSave = { newText, newStart, newEnd ->
-                viewModel.updateCue(cue.id, newText, newStart, newEnd)
+            onSave = { newText, newTranslatedText, newStart, newEnd ->
+                viewModel.updateCue(cue.id, newText, newTranslatedText, newStart, newEnd)
                 editingCue = null
             }
+        )
+    }
+
+    if (showTranslateSheet && uiState.cues.isNotEmpty()) {
+        val promptText = remember(uiState.cues, uiState.selectedGenre, uiState.customTranslateNote) {
+            viewModel.buildMasterPrompt()
+        }
+        TranslateMasterPromptSheet(
+            cueCount = uiState.cues.size,
+            selectedGenre = uiState.selectedGenre,
+            customNote = uiState.customTranslateNote,
+            generatedPrompt = promptText,
+            onSelectGenre = viewModel::selectGenre,
+            onCustomNoteChange = viewModel::updateCustomTranslateNote,
+            onLaunchInAppChatGpt = { finalPrompt ->
+                showTranslateSheet = false
+                activeWebViewPrompt = finalPrompt
+            },
+            onApplyTranslation = viewModel::applyTranslationResult,
+            onNotify = viewModel::showMessage,
+            onDismiss = { showTranslateSheet = false }
+        )
+    }
+
+    activeWebViewPrompt?.let { promptToRun ->
+        ChatGptWebAutomationDialog(
+            prompt = promptToRun,
+            onTranslationReceived = { response ->
+                viewModel.applyTranslationResult(response)
+            },
+            onDismiss = { activeWebViewPrompt = null }
         )
     }
 }
@@ -622,6 +660,7 @@ private fun CompactStudioWorkspace(
     activeCue: SubtitleCue?,
     viewModel: HanSubViewModel,
     onEditCue: (SubtitleCue) -> Unit,
+    onOpenTranslate: () -> Unit,
     onExportSrt: () -> Unit,
     onShareSrt: () -> Unit,
     onCopySrt: () -> Unit,
@@ -676,7 +715,11 @@ private fun CompactStudioWorkspace(
                 }
             } else {
                 item(key = "cues_header") {
-                    CuesSectionHeader(cueCount = uiState.cues.size)
+                    CuesSectionHeader(
+                        cueCount = uiState.cues.size,
+                        hasVietnamese = uiState.hasVietnameseTranslation,
+                        onOpenTranslate = onOpenTranslate
+                    )
                 }
 
                 itemsIndexed(uiState.cues, key = { _, cue -> cue.id }) { index, cue ->
@@ -696,6 +739,9 @@ private fun CompactStudioWorkspace(
         AnimatedVisibility(visible = uiState.cues.isNotEmpty()) {
             SrtExportBottomBar(
                 cueCount = uiState.cues.size,
+                hasVietnamese = uiState.hasVietnameseTranslation,
+                exportMode = uiState.exportMode,
+                onSelectExportMode = viewModel::selectExportMode,
                 onExportSrt = onExportSrt,
                 onShareSrt = onShareSrt,
                 onCopySrt = onCopySrt
@@ -710,6 +756,7 @@ private fun WideStudioWorkspace(
     activeCue: SubtitleCue?,
     viewModel: HanSubViewModel,
     onEditCue: (SubtitleCue) -> Unit,
+    onOpenTranslate: () -> Unit,
     onExportSrt: () -> Unit,
     onShareSrt: () -> Unit,
     onCopySrt: () -> Unit,
@@ -766,7 +813,11 @@ private fun WideStudioWorkspace(
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            CuesSectionHeader(cueCount = uiState.cues.size)
+            CuesSectionHeader(
+                cueCount = uiState.cues.size,
+                hasVietnamese = uiState.hasVietnameseTranslation,
+                onOpenTranslate = onOpenTranslate
+            )
 
             LazyColumn(
                 modifier = Modifier
@@ -794,6 +845,9 @@ private fun WideStudioWorkspace(
             if (uiState.cues.isNotEmpty()) {
                 SrtExportBottomBar(
                     cueCount = uiState.cues.size,
+                    hasVietnamese = uiState.hasVietnameseTranslation,
+                    exportMode = uiState.exportMode,
+                    onSelectExportMode = viewModel::selectExportMode,
                     onExportSrt = onExportSrt,
                     onShareSrt = onShareSrt,
                     onCopySrt = onCopySrt
@@ -973,28 +1027,65 @@ private fun OcrScanControlCard(
 }
 
 @Composable
-private fun CuesSectionHeader(cueCount: Int) {
-    Row(
+private fun CuesSectionHeader(
+    cueCount: Int,
+    hasVietnamese: Boolean,
+    onOpenTranslate: () -> Unit
+) {
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Text(
-            text = "Danh sách phụ đề tiếng Trung",
-            style = MaterialTheme.typography.titleMedium,
-            color = TextPrimary
-        )
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = JadeContainer
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "$cueCount dòng SRT",
-                style = MaterialTheme.typography.labelMedium,
-                color = JadeSecondary,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                text = if (hasVietnamese) "Phụ đề Trung - Việt" else "Danh sách phụ đề tiếng Trung",
+                style = MaterialTheme.typography.titleMedium,
+                color = TextPrimary
+            )
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = JadeContainer
+            ) {
+                Text(
+                    text = "$cueCount dòng SRT",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = JadeSecondary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        FilledTonalButton(
+            onClick = onOpenTranslate,
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = AmberContainer,
+                contentColor = AmberLight
+            ),
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("open_translate_sheet_button")
+        ) {
+            Icon(
+                imageVector = Icons.Default.Translate,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = if (hasVietnamese) {
+                    "Dịch lại / Đổi phong cách Short (ChatGPT Web)"
+                } else {
+                    "Dịch sang Tiếng Việt bằng ChatGPT Web (Không cần đăng nhập)"
+                },
+                style = MaterialTheme.typography.labelLarge
             )
         }
     }
@@ -1030,6 +1121,9 @@ private fun EmptyCuesNotice() {
 @Composable
 private fun SrtExportBottomBar(
     cueCount: Int,
+    hasVietnamese: Boolean,
+    exportMode: SrtExportMode,
+    onSelectExportMode: (SrtExportMode) -> Unit,
     onExportSrt: () -> Unit,
     onShareSrt: () -> Unit,
     onCopySrt: () -> Unit
@@ -1039,61 +1133,96 @@ private fun SrtExportBottomBar(
         color = StudioSurfaceElevated,
         tonalElevation = 6.dp
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Button(
-                onClick = onExportSrt,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = JadeSecondary,
-                    contentColor = ObsidianBg
-                ),
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .testTag("export_srt_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "${stringResource(R.string.export_srt)} ($cueCount)",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
-                )
+            if (hasVietnamese) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Xuất:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary
+                    )
+                    SrtExportMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = exportMode == mode,
+                            onClick = { onSelectExportMode(mode) },
+                            label = { Text(mode.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = JadeContainer,
+                                selectedLabelColor = JadeSecondary
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("export_mode_${mode.name.lowercase()}")
+                        )
+                    }
+                }
             }
 
-            IconButton(
-                onClick = onShareSrt,
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("share_srt_button")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Default.Share,
-                    contentDescription = stringResource(R.string.share_srt),
-                    tint = TextPrimary
-                )
-            }
+                Button(
+                    onClick = onExportSrt,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = JadeSecondary,
+                        contentColor = ObsidianBg
+                    ),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("export_srt_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "${stringResource(R.string.export_srt)} ${exportMode.label} ($cueCount)",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
 
-            IconButton(
-                onClick = onCopySrt,
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("copy_srt_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ContentCopy,
-                    contentDescription = stringResource(R.string.copy_srt),
-                    tint = TextPrimary
-                )
+                IconButton(
+                    onClick = onShareSrt,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("share_srt_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Share,
+                        contentDescription = stringResource(R.string.share_srt),
+                        tint = TextPrimary
+                    )
+                }
+
+                IconButton(
+                    onClick = onCopySrt,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("copy_srt_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ContentCopy,
+                        contentDescription = stringResource(R.string.copy_srt),
+                        tint = TextPrimary
+                    )
+                }
             }
         }
     }

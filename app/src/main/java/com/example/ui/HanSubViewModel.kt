@@ -14,11 +14,15 @@ import com.example.data.SubtitleProjectRepository
 import com.example.model.FrameTestResult
 import com.example.model.OcrScanConfig
 import com.example.model.ScanProgress
+import com.example.model.ShortGenrePreset
+import com.example.model.SrtExportMode
 import com.example.model.SubtitleCue
 import com.example.model.SubtitleRoi
 import com.example.ocr.ChineseOcrEngine
+import com.example.ocr.MasterPromptBuilder
 import com.example.ocr.OcrScanEvent
 import com.example.ocr.SrtFormatter
+import com.example.ocr.TranslationParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -53,9 +57,15 @@ data class HanSubUiState(
     val isTestingFrame: Boolean = false,
     val frameTestResult: FrameTestResult? = null,
     val frameTestError: String? = null,
+    val selectedGenre: ShortGenrePreset = ShortGenrePreset.UNIVERSAL,
+    val customTranslateNote: String = "",
+    val exportMode: SrtExportMode = SrtExportMode.CHINESE_ONLY,
     val snackbarMessage: String? = null,
     val savedProjects: List<SubtitleProjectEntity> = emptyList()
-)
+) {
+    val hasVietnameseTranslation: Boolean
+        get() = cues.any { it.translatedText.isNotBlank() }
+}
 
 class HanSubViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -175,6 +185,8 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
     fun openSavedProject(project: SubtitleProjectEntity) {
         scanJob?.cancel()
         val uri = Uri.parse(project.videoUriString)
+        val loadedCues = project.toCues()
+        val hasVi = loadedCues.any { it.translatedText.isNotBlank() }
         _uiState.update {
             it.copy(
                 activeTab = AppTab.STUDIO,
@@ -183,7 +195,8 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
                 videoTitle = project.videoTitle,
                 durationMs = project.durationMs,
                 roi = project.toRoi(),
-                cues = project.toCues(),
+                cues = loadedCues,
+                exportMode = if (hasVi) SrtExportMode.VIETNAMESE_ONLY else SrtExportMode.CHINESE_ONLY,
                 frameTestResult = null,
                 frameTestError = null,
                 playbackError = null,
@@ -393,7 +406,13 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
         scanJob?.cancel()
     }
 
-    fun updateCue(cueId: String, newText: String, newStartMs: Long, newEndMs: Long) {
+    fun updateCue(
+        cueId: String,
+        newText: String,
+        newTranslatedText: String,
+        newStartMs: Long,
+        newEndMs: Long
+    ) {
         _uiState.update { state ->
             val updated = state.cues
                 .map { cue ->
@@ -402,6 +421,7 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
                         val safeEnd = newEndMs.coerceAtLeast(safeStart + 150L)
                         cue.copy(
                             text = newText.trim(),
+                            translatedText = newTranslatedText.trim(),
                             startMs = safeStart,
                             endMs = safeEnd
                         )
@@ -409,12 +429,54 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
                         cue
                     }
                 }
-                .filter { it.text.isNotBlank() }
+                .filter { it.text.isNotBlank() || it.translatedText.isNotBlank() }
                 .sortedBy { it.startMs }
                 .mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
             state.copy(cues = updated)
         }
         persistCurrentProjectAsync()
+    }
+
+    fun selectGenre(genre: ShortGenrePreset) {
+        _uiState.update { it.copy(selectedGenre = genre) }
+    }
+
+    fun updateCustomTranslateNote(note: String) {
+        _uiState.update { it.copy(customTranslateNote = note) }
+    }
+
+    fun selectExportMode(mode: SrtExportMode) {
+        _uiState.update { it.copy(exportMode = mode) }
+    }
+
+    fun buildMasterPrompt(): String {
+        val state = _uiState.value
+        return MasterPromptBuilder.buildPrompt(
+            cues = state.cues,
+            genre = state.selectedGenre,
+            customNote = state.customTranslateNote
+        )
+    }
+
+    fun applyTranslationResult(rawResponse: String): Boolean {
+        val state = _uiState.value
+        if (state.cues.isEmpty()) return false
+        val result = TranslationParser.parseAndApply(rawResponse, state.cues)
+        if (result.matchedCount == 0) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Không nhận dạng được dòng dịch nào. Hãy kiểm tra lại nội dung đã dán từ ChatGPT.")
+            }
+            return false
+        }
+        _uiState.update {
+            it.copy(
+                cues = result.updatedCues,
+                exportMode = SrtExportMode.VIETNAMESE_ONLY,
+                snackbarMessage = "Đã ghép thành công ${result.matchedCount}/${result.totalCount} dòng tiếng Việt!"
+            )
+        }
+        persistCurrentProjectAsync()
+        return true
     }
 
     fun mergeCueWithNext(cueId: String) {
@@ -429,9 +491,16 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     "${current.text}\n${next.text}"
                 }
+                val mergedVi = when {
+                    current.translatedText.isBlank() -> next.translatedText
+                    next.translatedText.isBlank() -> current.translatedText
+                    current.translatedText == next.translatedText -> current.translatedText
+                    else -> "${current.translatedText}\n${next.translatedText}"
+                }
                 list[idx] = current.copy(
                     endMs = maxOf(current.endMs, next.endMs),
-                    text = mergedText
+                    text = mergedText,
+                    translatedText = mergedVi
                 )
                 list.removeAt(idx + 1)
             }
@@ -452,13 +521,14 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun exportSrtToUri(destinationUri: Uri) {
-        val cues = _uiState.value.cues
+        val state = _uiState.value
+        val cues = state.cues
         if (cues.isEmpty()) return
         viewModelScope.launch {
-            repository.writeSrtToUri(appContext, destinationUri, cues)
+            repository.writeSrtToUri(appContext, destinationUri, cues, state.exportMode)
                 .onSuccess { count ->
                     _uiState.update {
-                        it.copy(snackbarMessage = "Đã xuất thành công $count dòng phụ đề ra tệp .SRT!")
+                        it.copy(snackbarMessage = "Đã xuất thành công $count dòng (${state.exportMode.label}) ra tệp .SRT!")
                     }
                 }
                 .onFailure { err ->
@@ -473,7 +543,7 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.cues.isEmpty()) return
         viewModelScope.launch {
-            repository.createShareableSrtUri(appContext, state.videoTitle, state.cues)
+            repository.createShareableSrtUri(appContext, state.videoTitle, state.cues, state.exportMode)
                 .onSuccess(onReady)
                 .onFailure { err ->
                     _uiState.update {
@@ -483,14 +553,18 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun buildFullSrtText(): String = SrtFormatter.toSrt(_uiState.value.cues)
+    fun buildFullSrtText(): String {
+        val state = _uiState.value
+        return SrtFormatter.toSrt(state.cues, state.exportMode)
+    }
 
     fun suggestedSrtFileName(): String {
-        val base = _uiState.value.videoTitle
+        val state = _uiState.value
+        val base = state.videoTitle
             .substringBeforeLast('.')
             .replace(Regex("[^a-zA-Z0-9_\\-\\p{L}]"), "_")
             .ifBlank { "phude_tieng_trung" }
-        return "${base}_zh.srt"
+        return "${base}${state.exportMode.fileSuffix}.srt"
     }
 
     fun showMessage(msg: String) {
