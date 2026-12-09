@@ -19,11 +19,10 @@ android {
     versionCode = 1
     versionName = "1.0"
 
-    val resolvedBackendBaseUrl = (project.findProperty("BACKEND_BASE_URL") as? String)
-      ?.trim()
-      ?.takeIf { it.isNotEmpty() }
-      ?: System.getenv("BACKEND_BASE_URL")?.trim()?.takeIf { it.isNotEmpty() }
-      ?: run {
+    val resolvedBackendBaseUrl = listOfNotNull(
+      (project.findProperty("BACKEND_BASE_URL") as? String),
+      System.getenv("BACKEND_BASE_URL"),
+      run {
         val rootEnvFile = rootProject.file(".env")
         if (rootEnvFile.exists()) {
           rootEnvFile.readLines()
@@ -31,13 +30,14 @@ android {
             .map { it.trim() }
             .firstOrNull { it.startsWith("BACKEND_BASE_URL=") && !it.startsWith("#") }
             ?.substringAfter("=")
-            ?.trim()
-            ?.trim('"')
-            ?.takeIf { it.isNotEmpty() }
         } else {
           null
         }
       }
+    )
+      .asSequence()
+      .map { it.trim().trim('"', '\'').trim() }
+      .firstOrNull { it.isNotEmpty() }
       ?: "https://BACKEND_BASE_URL"
     val escapedBackendBaseUrl = resolvedBackendBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")
     buildConfigField("String", "BACKEND_BASE_URL", "\"$escapedBackendBaseUrl\"")

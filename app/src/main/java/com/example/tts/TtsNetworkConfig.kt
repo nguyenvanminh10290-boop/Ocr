@@ -12,15 +12,18 @@ import java.util.concurrent.TimeUnit
 object BackendUrlValidator {
 
     private const val PLACEHOLDER_HOST = "BACKEND_BASE_URL"
+    private const val EXAMPLE_PLACEHOLDER_HOST = "your-fastapi-backend.example.com"
 
     fun validateHttpsBaseUrl(rawUrl: String): Result<String> {
-        val trimmed = rawUrl.trim()
+        val trimmed = rawUrl.trim().trim('"', '\'').trim()
         if (trimmed.isEmpty()) {
             return Result.failure(
-                IllegalStateException("Chưa cấu hình BACKEND_BASE_URL trong BuildConfig/gradle.properties.")
+                IllegalStateException("Chưa cấu hình BACKEND_BASE_URL trong gradle.properties.")
             )
         }
-        if (trimmed.contains(PLACEHOLDER_HOST, ignoreCase = true)) {
+        if (trimmed.contains(PLACEHOLDER_HOST, ignoreCase = true) ||
+            trimmed.contains(EXAMPLE_PLACEHOLDER_HOST, ignoreCase = true)
+        ) {
             return Result.failure(
                 IllegalStateException(
                     "Chưa thiết lập địa chỉ backend thật (đang dùng placeholder BACKEND_BASE_URL). Hãy cấu hình BACKEND_BASE_URL=https://... trong gradle.properties."

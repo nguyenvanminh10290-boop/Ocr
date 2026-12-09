@@ -118,11 +118,16 @@ class TtsDubbingTest {
     fun backendUrlValidatorEnforcesRealHttpsUrl() {
         assertTrue(BackendUrlValidator.validateHttpsBaseUrl("").isFailure)
         assertTrue(BackendUrlValidator.validateHttpsBaseUrl("https://BACKEND_BASE_URL").isFailure)
+        assertTrue(BackendUrlValidator.validateHttpsBaseUrl("https://your-fastapi-backend.example.com").isFailure)
         assertTrue(BackendUrlValidator.validateHttpsBaseUrl("http://example.com").isFailure)
 
         val valid = BackendUrlValidator.validateHttpsBaseUrl("https://tts.hansub.app")
         assertTrue(valid.isSuccess)
         assertEquals("https://tts.hansub.app/", valid.getOrNull())
+
+        val quotedValid = BackendUrlValidator.validateHttpsBaseUrl("\"https://tts.hansub.app/\"")
+        assertTrue(quotedValid.isSuccess)
+        assertEquals("https://tts.hansub.app/", quotedValid.getOrNull())
     }
 
     @Test
