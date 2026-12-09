@@ -310,6 +310,7 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
         scanJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
+                    cues = emptyList(),
                     scanProgress = ScanProgress(
                         isScanning = true,
                         processedFrames = 0,
@@ -331,14 +332,15 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
                     when (event) {
                         is OcrScanEvent.Progress -> {
                             _uiState.update {
+                                val nextCues = if (event.partialCues.isNotEmpty()) event.partialCues else it.cues
                                 it.copy(
-                                    cues = event.partialCues,
+                                    cues = nextCues,
                                     scanProgress = ScanProgress(
                                         isScanning = true,
                                         processedFrames = event.processedFrames,
                                         totalFrames = event.totalFrames,
                                         currentTimestampMs = event.currentTimestampMs,
-                                        detectedCueCount = event.partialCues.size
+                                        detectedCueCount = nextCues.size
                                     )
                                 )
                             }

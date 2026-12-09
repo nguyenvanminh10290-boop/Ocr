@@ -11,12 +11,12 @@ data class SubtitleCue(
 )
 
 data class OcrScanConfig(
-    val sampleIntervalMs: Long = 350L,
+    val sampleIntervalMs: Long = 250L,
     val enhanceContrast: Boolean = true,
     val chineseOnlyFilter: Boolean = true,
     val exactFrameSeeking: Boolean = true,
-    val minCueDurationMs: Long = 220L,
-    val similarityThreshold: Float = 0.68f
+    val minCueDurationMs: Long = 150L,
+    val similarityThreshold: Float = 0.62f
 )
 
 data class ScanProgress(

@@ -3,6 +3,7 @@ package com.example
 import com.example.model.OcrScanConfig
 import com.example.model.SubtitleCue
 import com.example.model.SubtitleRoi
+import com.example.ocr.BitmapSubtitleProcessor
 import com.example.ocr.ChineseTextPostProcessor
 import com.example.ocr.FrameObservation
 import com.example.ocr.SrtFormatter
@@ -21,10 +22,17 @@ class ChineseSubtitleProcessorTest {
     }
 
     @Test
-    fun normalizeKeepsLatinWordsWhenMixedWithChinese() {
-        val raw = "我 喜 欢 AI Studio 2026"
+    fun normalizeStripsStrayPunctuationAndEnglishMixedInsideChinese() {
+        val raw = ":我’们!今l天a去;吃:饭'! \n hello world"
         val cleaned = ChineseTextPostProcessor.normalizeSubtitleText(raw, chineseOnlyFilter = true)
-        assertEquals("我喜欢 AI Studio 2026", cleaned)
+        assertEquals("我们今天去吃饭", cleaned)
+    }
+
+    @Test
+    fun normalizePreservesKnownUppercaseAcronymsWithChinese() {
+        val raw = "我 喜 欢 AI 和 VIP"
+        val cleaned = ChineseTextPostProcessor.normalizeSubtitleText(raw, chineseOnlyFilter = true)
+        assertEquals("我喜欢 AI 和 VIP", cleaned)
     }
 
     @Test
@@ -35,26 +43,26 @@ class ChineseSubtitleProcessorTest {
 
     @Test
     fun consolidateUsesMajorityVoteToFixSingleFrameGlitch() {
-        val config = OcrScanConfig(sampleIntervalMs = 350L, minCueDurationMs = 220L)
+        val config = OcrScanConfig(sampleIntervalMs = 250L, minCueDurationMs = 150L)
         val observations = listOf(
             FrameObservation(1000L, "今天天气很好", "今天天气很好"),
-            FrameObservation(1350L, "今天天气很好", "今天天气很好"),
-            FrameObservation(1700L, "今天天气很妤", "今天天气很妤"), // 1-char OCR glitch
-            FrameObservation(2050L, "今天天气很好", "今天天气很好"),
-            FrameObservation(2750L, "我们走吧", "我们走吧"),
-            FrameObservation(3100L, "我们走吧", "我们走吧")
+            FrameObservation(1250L, "今天天气很好", "今天天气很好"),
+            FrameObservation(1500L, "今天天气很妤", "今天天气很妤"), // 1-char OCR glitch
+            FrameObservation(1750L, "今天天气很好", "今天天气很好"),
+            FrameObservation(2500L, "我们走吧", "我们走吧"),
+            FrameObservation(2750L, "我们走吧", "我们走吧")
         )
 
         val cues = ChineseTextPostProcessor.consolidateFrameObservations(observations, config)
         assertEquals(2, cues.size)
         assertEquals(1, cues[0].index)
         assertEquals(1000L, cues[0].startMs)
-        assertEquals(2400L, cues[0].endMs)
+        assertEquals(2000L, cues[0].endMs)
         assertEquals("今天天气很好", cues[0].text)
 
         assertEquals(2, cues[1].index)
-        assertEquals(2750L, cues[1].startMs)
-        assertEquals(3450L, cues[1].endMs)
+        assertEquals(2500L, cues[1].startMs)
+        assertEquals(3000L, cues[1].endMs)
         assertEquals("我们走吧", cues[1].text)
     }
 
@@ -79,11 +87,12 @@ class ChineseSubtitleProcessorTest {
     }
 
     @Test
-    fun subtitleRoiNormalizedClampsMinimumDimensions() {
-        val roi = SubtitleRoi(left = 0.95f, top = 0.98f, right = 0.96f, bottom = 0.99f).normalized()
-        assertTrue(roi.widthFraction >= 0.119f)
-        assertTrue(roi.heightFraction >= 0.059f)
-        assertTrue(roi.right <= 1.0f)
-        assertTrue(roi.bottom <= 1.0f)
+    fun subtitleRoiRotationMappingMapsDisplayBottomToCodedEdge() {
+        val bottom = SubtitleRoi(left = 0.1f, top = 0.8f, right = 0.9f, bottom = 0.95f)
+        val coded90 = BitmapSubtitleProcessor.mapDisplayRoiToCoded(bottom, 90)
+        assertEquals(0.8f, coded90.left, 0.001f)
+        assertEquals(0.95f, coded90.right, 0.001f)
+        assertEquals(0.1f, coded90.top, 0.001f)
+        assertEquals(0.9f, coded90.bottom, 0.001f)
     }
 }

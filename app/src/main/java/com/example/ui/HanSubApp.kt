@@ -829,7 +829,7 @@ private fun OcrScanControlCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val intervalOptions = listOf(250L to "0.25s", 350L to "0.35s", 500L to "0.5s", 900L to "0.9s")
+                val intervalOptions = listOf(200L to "0.2s", 250L to "0.25s", 400L to "0.4s", 700L to "0.7s")
                 intervalOptions.forEach { (ms, label) ->
                     FilterChip(
                         selected = config.sampleIntervalMs == ms,
@@ -855,7 +855,7 @@ private fun OcrScanControlCard(
                             modifier = Modifier.size(16.dp)
                         )
                     },
-                    label = { Text("Tăng nét chữ") },
+                    label = { Text("Cứu chữ mờ") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = JadeContainer,
                         selectedLabelColor = JadeSecondary
@@ -874,7 +874,7 @@ private fun OcrScanControlCard(
                             modifier = Modifier.size(16.dp)
                         )
                     },
-                    label = { Text("Lọc chữ Trung") },
+                    label = { Text("Chỉ giữ tiếng Trung") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = JadeContainer,
                         selectedLabelColor = JadeSecondary

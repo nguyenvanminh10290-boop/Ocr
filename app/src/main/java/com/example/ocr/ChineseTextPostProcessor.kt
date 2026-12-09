@@ -14,12 +14,31 @@ data class FrameObservation(
 
 object ChineseTextPostProcessor {
 
-    private val cjkCharRegex = Regex("[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF]")
     private val spaceBetweenCjkRegex = Regex(
         "(?<=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF\\u3000-\\u303F\\uFF00-\\uFFEF])\\s+(?=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF\\u3000-\\u303F\\uFF00-\\uFFEF])"
     )
     private val stripCompareRegex = Regex("[\\s，。！？、；：“”‘’（）《》【】,.!?;:\"'()\\-—…]")
-    private val strayPunctuationOnlyRegex = Regex("^[|\\-_~·•.,:;'\"`^\\\\/]+$")
+    private val strayPunctuationOnlyRegex = Regex("^[|\\-_~·•.,:;'\"`^\\\\/!！?？’‘“”]+$")
+
+    // Punctuation artifacts like !, ’, :, ;, ', | stuck between Chinese characters
+    private val inlineNoisePunctuationRegex = Regex(
+        "(?<=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF])\\s*[!！'’\"`´:;；：|·•~^\\\\/_]+\\s*(?=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF])"
+    )
+    private val leadingNoisePunctuationRegex = Regex("^[\\s'’\"`´:;；：|·•~^\\\\/_!！,，.。\\-]+")
+    private val trailingNoisePunctuationRegex = Regex("[\\s'’\"`´:;；：|·•~^\\\\/_!,.\\-]+$")
+
+    // Stray Latin artifacts misread from damaged Hanzi strokes
+    private val gluedLatinBetweenHanziRegex = Regex(
+        "(?<=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF])\\s*([A-Za-z]{1,3})\\s*(?=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF])"
+    )
+    private val leadingStrayLatinRegex = Regex("^[A-Za-z]{1,2}(?=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF])|^[a-z]{1,4}\\s+(?=[\\u4E00-\\u9FFF])")
+    private val trailingStrayLatinRegex = Regex("(?<=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF])[A-Za-z]{1,2}$|\\s+[a-z]{1,4}$")
+    private val isolatedLowercaseTokenRegex = Regex("(?<=\\s|^)[a-z]{1,4}(?=\\s|$)")
+
+    private val allowedUpperAcronyms = setOf(
+        "AI", "TV", "MV", "VIP", "APP", "CEO", "CFO", "CTO", "OK", "PK",
+        "DJ", "IQ", "EQ", "QQ", "PC", "CD", "DVD", "USB", "GPS", "KTV", "NBA", "CBD", "ATM"
+    )
 
     fun isChineseChar(ch: Char): Boolean {
         val code = ch.code
@@ -43,17 +62,58 @@ object ChineseTextPostProcessor {
             .replace("\u200B", "")
             .replace("\uFEFF", "")
             .lines()
-            .map { line ->
-                line.trim()
+            .mapNotNull { rawLine ->
+                var line = rawLine.trim()
                     .replace(Regex("\\s+"), " ")
                     .replace(spaceBetweenCjkRegex, "")
-                    .trim('|', '_', '~', ' ')
-            }
-            .filter { line ->
-                line.isNotBlank() && !strayPunctuationOnlyRegex.matches(line)
-            }
-            .filter { line ->
-                if (chineseOnlyFilter) containsChinese(line) else true
+
+                if (line.isBlank() || strayPunctuationOnlyRegex.matches(line)) {
+                    return@mapNotNull null
+                }
+
+                val hanziCount = countChineseChars(line)
+                val latinCount = line.count { it in 'A'..'Z' || it in 'a'..'z' }
+
+                if (chineseOnlyFilter) {
+                    if (hanziCount == 0) return@mapNotNull null
+                    // Drop mostly-English watermark/bilingual lines mixed into ROI
+                    if (hanziCount <= 1 && latinCount >= 3) return@mapNotNull null
+                    if (latinCount > hanziCount * 2 && latinCount >= 6) return@mapNotNull null
+
+                    // Strip stray Latin letters glued to or mixed inside Chinese text
+                    line = gluedLatinBetweenHanziRegex.replace(line) { match ->
+                        val token = match.groupValues[1]
+                        if (token in allowedUpperAcronyms) " $token " else ""
+                    }
+                    line = leadingStrayLatinRegex.replace(line, "")
+                    line = trailingStrayLatinRegex.replace(line, "")
+                    line = isolatedLowercaseTokenRegex.replace(line, "")
+                    // Remove any remaining isolated 1-letter Latin tokens surrounded by spaces unless uppercase acronym
+                    line = Regex("(?<=\\s|^)[A-Za-z](?=\\s|$)").replace(line, "")
+                    // Remove remaining multi-letter non-acronym English words if surrounded by Chinese
+                    line = Regex("(?<=[\\u4E00-\\u9FFF\\s])[A-Za-z]{2,}(?=[\\u4E00-\\u9FFF\\s]|$)").replace(line) { m ->
+                        if (m.value in allowedUpperAcronyms) m.value else ""
+                    }
+                }
+
+                // Clean misrecognized punctuation inside and on edges of Chinese text (!, ’, :, ;, etc.)
+                if (hanziCount > 0) {
+                    line = inlineNoisePunctuationRegex.replace(line, "")
+                    line = leadingNoisePunctuationRegex.replace(line, "")
+                    line = trailingNoisePunctuationRegex.replace(line, "")
+                    line = line
+                        .replace(Regex("\\s+"), " ")
+                        .replace(spaceBetweenCjkRegex, "")
+                        .trim()
+                }
+
+                if (line.isBlank() || strayPunctuationOnlyRegex.matches(line)) {
+                    null
+                } else if (chineseOnlyFilter && !containsChinese(line)) {
+                    null
+                } else {
+                    line
+                }
             }
 
         return cleanedLines.joinToString("\n").trim()
@@ -101,7 +161,7 @@ object ChineseTextPostProcessor {
         if (nonEmpty.isEmpty()) return emptyList()
 
         val clusters = mutableListOf<MutableList<FrameObservation>>()
-        val maxGapMs = config.sampleIntervalMs * 2L + 100L
+        val maxGapMs = config.sampleIntervalMs * 2L + 120L
 
         for (obs in nonEmpty) {
             val currentCluster = clusters.lastOrNull()
@@ -143,13 +203,12 @@ object ChineseTextPostProcessor {
 
         if (rawCues.isEmpty()) return emptyList()
 
-        // Bridge short OCR blinks for identical text and clamp overlaps
         val merged = mutableListOf<SubtitleCue>()
         for (cue in rawCues) {
             val prev = merged.lastOrNull()
             if (prev != null &&
-                similarityRatio(prev.text, cue.text) >= 0.9f &&
-                (cue.startMs - prev.endMs) <= config.sampleIntervalMs + 180L
+                similarityRatio(prev.text, cue.text) >= 0.85f &&
+                (cue.startMs - prev.endMs) <= config.sampleIntervalMs + 220L
             ) {
                 val chosenText = if (countChineseChars(cue.text) > countChineseChars(prev.text)) {
                     cue.text
