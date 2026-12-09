@@ -41,12 +41,14 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -103,6 +105,7 @@ import com.example.model.SubtitleCue
 import com.example.ocr.SrtFormatter
 import com.example.ui.components.ChatGptWebAutomationDialog
 import com.example.ui.components.CueEditDialog
+import com.example.ui.components.DubbingScreen
 import com.example.ui.components.ProjectsHistoryScreen
 import com.example.ui.components.SubtitleCueCard
 import com.example.ui.components.TranslateMasterPromptSheet
@@ -126,9 +129,11 @@ import kotlin.math.roundToInt
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HanSubApp(
-    viewModel: HanSubViewModel = viewModel()
+    viewModel: HanSubViewModel = viewModel(),
+    dubbingViewModel: DubbingViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val dubbingUiState by dubbingViewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -157,6 +162,13 @@ fun HanSubApp(
         }
     )
 
+    val exportDubbingAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("audio/mpeg"),
+        onResult = { uri ->
+            uri?.let { dubbingViewModel.saveAudioToUri(it) }
+        }
+    )
+
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage
         if (msg != null) {
@@ -165,7 +177,15 @@ fun HanSubApp(
         }
     }
 
-    if (uiState.activeTab == AppTab.HISTORY) {
+    LaunchedEffect(dubbingUiState.snackbarMessage) {
+        val msg = dubbingUiState.snackbarMessage
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg)
+            dubbingViewModel.consumeSnackbar()
+        }
+    }
+
+    if (uiState.activeTab == AppTab.HISTORY || uiState.activeTab == AppTab.DUBBING) {
         BackHandler {
             viewModel.selectTab(AppTab.STUDIO)
         }
@@ -303,6 +323,25 @@ fun HanSubApp(
                             modifier = Modifier.testTag("nav_studio_tab")
                         )
                         NavigationBarItem(
+                            selected = uiState.activeTab == AppTab.DUBBING,
+                            onClick = { viewModel.selectTab(AppTab.DUBBING) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (uiState.activeTab == AppTab.DUBBING) Icons.Filled.RecordVoiceOver else Icons.Outlined.RecordVoiceOver,
+                                    contentDescription = stringResource(R.string.dubbing_tab_title)
+                                )
+                            },
+                            label = { Text(stringResource(R.string.dubbing_tab_title)) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = JadeSecondary,
+                                selectedTextColor = JadeSecondary,
+                                indicatorColor = JadeContainer,
+                                unselectedIconColor = TextMuted,
+                                unselectedTextColor = TextMuted
+                            ),
+                            modifier = Modifier.testTag("nav_dubbing_tab")
+                        )
+                        NavigationBarItem(
                             selected = uiState.activeTab == AppTab.HISTORY,
                             onClick = { viewModel.selectTab(AppTab.HISTORY) },
                             icon = {
@@ -359,6 +398,18 @@ fun HanSubApp(
                             modifier = Modifier.testTag("rail_studio_tab")
                         )
                         NavigationRailItem(
+                            selected = uiState.activeTab == AppTab.DUBBING,
+                            onClick = { viewModel.selectTab(AppTab.DUBBING) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (uiState.activeTab == AppTab.DUBBING) Icons.Filled.RecordVoiceOver else Icons.Outlined.RecordVoiceOver,
+                                    contentDescription = stringResource(R.string.dubbing_tab_title)
+                                )
+                            },
+                            label = { Text(stringResource(R.string.dubbing_tab_title)) },
+                            modifier = Modifier.testTag("rail_dubbing_tab")
+                        )
+                        NavigationRailItem(
                             selected = uiState.activeTab == AppTab.HISTORY,
                             onClick = { viewModel.selectTab(AppTab.HISTORY) },
                             icon = {
@@ -379,6 +430,28 @@ fun HanSubApp(
                             projects = uiState.savedProjects,
                             onOpenProject = { viewModel.openSavedProject(it) },
                             onDeleteProject = { viewModel.deleteSavedProject(it) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    AppTab.DUBBING -> {
+                        DubbingScreen(
+                            uiState = dubbingUiState,
+                            hasStudioScript = uiState.cues.isNotEmpty(),
+                            onImportStudioScript = {
+                                dubbingViewModel.importScript(viewModel.buildDubbingScript())
+                            },
+                            onTextChange = dubbingViewModel::updateText,
+                            onSelectVoice = dubbingViewModel::selectVoice,
+                            onRefreshVoices = dubbingViewModel::refreshVoices,
+                            onGenerateClick = dubbingViewModel::generateDubbing,
+                            onCancelClick = dubbingViewModel::cancelGeneration,
+                            onTogglePlayPause = dubbingViewModel::togglePlayPause,
+                            onSeekAudio = dubbingViewModel::seekAudio,
+                            onReplayAudio = dubbingViewModel::replayAudio,
+                            onSaveAudioClick = {
+                                exportDubbingAudioLauncher.launch(dubbingViewModel.suggestedAudioFileName())
+                            },
                             modifier = Modifier.fillMaxSize()
                         )
                     }

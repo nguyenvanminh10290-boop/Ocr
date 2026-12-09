@@ -19,6 +19,29 @@ android {
     versionCode = 1
     versionName = "1.0"
 
+    val resolvedBackendBaseUrl = (project.findProperty("BACKEND_BASE_URL") as? String)
+      ?.trim()
+      ?.takeIf { it.isNotEmpty() }
+      ?: System.getenv("BACKEND_BASE_URL")?.trim()?.takeIf { it.isNotEmpty() }
+      ?: run {
+        val rootEnvFile = rootProject.file(".env")
+        if (rootEnvFile.exists()) {
+          rootEnvFile.readLines()
+            .asSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("BACKEND_BASE_URL=") && !it.startsWith("#") }
+            ?.substringAfter("=")
+            ?.trim()
+            ?.trim('"')
+            ?.takeIf { it.isNotEmpty() }
+        } else {
+          null
+        }
+      }
+      ?: "https://BACKEND_BASE_URL"
+    val escapedBackendBaseUrl = resolvedBackendBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+    buildConfigField("String", "BACKEND_BASE_URL", "\"$escapedBackendBaseUrl\"")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -73,6 +96,7 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("BACKEND_BASE_URL")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
@@ -103,7 +127,7 @@ dependencies {
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
   // implementation(libs.coil.compose)
-  // implementation(libs.converter.moshi)
+  implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:
   // implementation(libs.firebase.firestore)
@@ -118,11 +142,11 @@ dependencies {
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
-  // implementation(libs.logging.interceptor)
-  // implementation(libs.moshi.kotlin)
-  // implementation(libs.okhttp)
+  implementation(libs.logging.interceptor)
+  implementation(libs.moshi.kotlin)
+  implementation(libs.okhttp)
   // implementation(libs.play.services.location)
-  // implementation(libs.retrofit)
+  implementation(libs.retrofit)
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.ui.compose)
   implementation(libs.androidx.media3.common)
@@ -141,5 +165,5 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
-  // "ksp"(libs.moshi.kotlin.codegen)
+  "ksp"(libs.moshi.kotlin.codegen)
 }

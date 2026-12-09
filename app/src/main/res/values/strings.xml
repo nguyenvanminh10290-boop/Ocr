@@ -31,4 +31,10 @@
     <string name="cd_merge_cue">Gộp với câu tiếp theo</string>
     <string name="cd_delete_project">Xóa dự án</string>
     <string name="cd_seek_cue">Nhảy tới thời điểm câu phụ đề</string>
+    <string name="dubbing_tab_title">Lồng tiếng AI</string>
+    <string name="dubbing_generate_action">Tạo lồng tiếng AI</string>
+    <string name="dubbing_retry_action">Thử lại</string>
+    <string name="dubbing_save_audio">Lưu file audio (.mp3)</string>
+    <string name="cd_dubbing_play_pause">Phát hoặc tạm dừng audio lồng tiếng</string>
+    <string name="cd_dubbing_replay">Phát lại audio từ đầu</string>
 </resources>

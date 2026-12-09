@@ -36,6 +36,7 @@ import java.util.UUID
 
 enum class AppTab {
     STUDIO,
+    DUBBING,
     HISTORY
 }
 
@@ -556,6 +557,14 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
     fun buildFullSrtText(): String {
         val state = _uiState.value
         return SrtFormatter.toSrt(state.cues, state.exportMode)
+    }
+
+    fun buildDubbingScript(): String {
+        val cues = _uiState.value.cues
+        if (cues.isEmpty()) return ""
+        return cues.joinToString("\n") { cue ->
+            cue.translatedText.ifBlank { cue.text }.replace("\n", " ").trim()
+        }.trim()
     }
 
     fun suggestedSrtFileName(): String {
