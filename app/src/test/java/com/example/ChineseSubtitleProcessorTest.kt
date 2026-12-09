@@ -1,0 +1,89 @@
+package com.example
+
+import com.example.model.OcrScanConfig
+import com.example.model.SubtitleCue
+import com.example.model.SubtitleRoi
+import com.example.ocr.ChineseTextPostProcessor
+import com.example.ocr.FrameObservation
+import com.example.ocr.SrtFormatter
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ChineseSubtitleProcessorTest {
+
+    @Test
+    fun normalizeRemovesSpacesBetweenChineseCharacters() {
+        val raw = "  今 天 天 气   真 好 ！ \n  channel_watermark_123 "
+        val cleaned = ChineseTextPostProcessor.normalizeSubtitleText(raw, chineseOnlyFilter = true)
+        assertEquals("今天天气真好！", cleaned)
+    }
+
+    @Test
+    fun normalizeKeepsLatinWordsWhenMixedWithChinese() {
+        val raw = "我 喜 欢 AI Studio 2026"
+        val cleaned = ChineseTextPostProcessor.normalizeSubtitleText(raw, chineseOnlyFilter = true)
+        assertEquals("我喜欢 AI Studio 2026", cleaned)
+    }
+
+    @Test
+    fun containsChineseDetectsHanziAccurately() {
+        assertTrue(ChineseTextPostProcessor.containsChinese("你好世界"))
+        assertFalse(ChineseTextPostProcessor.containsChinese("12:34:56 HD"))
+    }
+
+    @Test
+    fun consolidateUsesMajorityVoteToFixSingleFrameGlitch() {
+        val config = OcrScanConfig(sampleIntervalMs = 350L, minCueDurationMs = 220L)
+        val observations = listOf(
+            FrameObservation(1000L, "今天天气很好", "今天天气很好"),
+            FrameObservation(1350L, "今天天气很好", "今天天气很好"),
+            FrameObservation(1700L, "今天天气很妤", "今天天气很妤"), // 1-char OCR glitch
+            FrameObservation(2050L, "今天天气很好", "今天天气很好"),
+            FrameObservation(2750L, "我们走吧", "我们走吧"),
+            FrameObservation(3100L, "我们走吧", "我们走吧")
+        )
+
+        val cues = ChineseTextPostProcessor.consolidateFrameObservations(observations, config)
+        assertEquals(2, cues.size)
+        assertEquals(1, cues[0].index)
+        assertEquals(1000L, cues[0].startMs)
+        assertEquals(2400L, cues[0].endMs)
+        assertEquals("今天天气很好", cues[0].text)
+
+        assertEquals(2, cues[1].index)
+        assertEquals(2750L, cues[1].startMs)
+        assertEquals(3450L, cues[1].endMs)
+        assertEquals("我们走吧", cues[1].text)
+    }
+
+    @Test
+    fun srtFormatterFormatsValidSubRipOutput() {
+        val cues = listOf(
+            SubtitleCue(id = "1", index = 1, startMs = 2350L, endMs = 4800L, text = "你好，世界！"),
+            SubtitleCue(id = "2", index = 2, startMs = 3661005L, endMs = 3665500L, text = "下一句")
+        )
+        val srt = SrtFormatter.toSrt(cues)
+        val expected = """
+            1
+            00:00:02,350 --> 00:00:04,800
+            你好，世界！
+
+            2
+            01:01:01,005 --> 01:01:05,500
+            下一句
+            
+        """.trimIndent()
+        assertEquals(expected, srt)
+    }
+
+    @Test
+    fun subtitleRoiNormalizedClampsMinimumDimensions() {
+        val roi = SubtitleRoi(left = 0.95f, top = 0.98f, right = 0.96f, bottom = 0.99f).normalized()
+        assertTrue(roi.widthFraction >= 0.119f)
+        assertTrue(roi.heightFraction >= 0.059f)
+        assertTrue(roi.right <= 1.0f)
+        assertTrue(roi.bottom <= 1.0f)
+    }
+}

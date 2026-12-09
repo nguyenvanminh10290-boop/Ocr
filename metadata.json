@@ -1,0 +1,6 @@
+{
+  "name": "HanSub",
+  "description": "Tách phụ đề cứng tiếng Trung từ video bằng OCR chuẩn xác, căn chỉnh vùng phụ đề trực tiếp trên video xem trước và xuất file SRT.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

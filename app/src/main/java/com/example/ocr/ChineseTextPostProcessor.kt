@@ -1,0 +1,237 @@
+package com.example.ocr
+
+import com.example.model.OcrScanConfig
+import com.example.model.SubtitleCue
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+
+data class FrameObservation(
+    val timestampMs: Long,
+    val rawText: String,
+    val normalizedText: String
+)
+
+object ChineseTextPostProcessor {
+
+    private val cjkCharRegex = Regex("[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF]")
+    private val spaceBetweenCjkRegex = Regex(
+        "(?<=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF\\u3000-\\u303F\\uFF00-\\uFFEF])\\s+(?=[\\u4E00-\\u9FFF\\u3400-\\u4DBF\\uF900-\\uFAFF\\u3000-\\u303F\\uFF00-\\uFFEF])"
+    )
+    private val stripCompareRegex = Regex("[\\s，。！？、；：“”‘’（）《》【】,.!?;:\"'()\\-—…]")
+    private val strayPunctuationOnlyRegex = Regex("^[|\\-_~·•.,:;'\"`^\\\\/]+$")
+
+    fun isChineseChar(ch: Char): Boolean {
+        val code = ch.code
+        return (code in 0x4E00..0x9FFF) ||
+            (code in 0x3400..0x4DBF) ||
+            (code in 0xF900..0xFAFF)
+    }
+
+    fun containsChinese(text: String): Boolean {
+        return text.any(::isChineseChar)
+    }
+
+    fun countChineseChars(text: String): Int {
+        return text.count(::isChineseChar)
+    }
+
+    fun normalizeSubtitleText(raw: String, chineseOnlyFilter: Boolean): String {
+        if (raw.isBlank()) return ""
+
+        val cleanedLines = raw
+            .replace("\u200B", "")
+            .replace("\uFEFF", "")
+            .lines()
+            .map { line ->
+                line.trim()
+                    .replace(Regex("\\s+"), " ")
+                    .replace(spaceBetweenCjkRegex, "")
+                    .trim('|', '_', '~', ' ')
+            }
+            .filter { line ->
+                line.isNotBlank() && !strayPunctuationOnlyRegex.matches(line)
+            }
+            .filter { line ->
+                if (chineseOnlyFilter) containsChinese(line) else true
+            }
+
+        return cleanedLines.joinToString("\n").trim()
+    }
+
+    fun similarityRatio(a: String, b: String): Float {
+        val cleanA = a.replace(stripCompareRegex, "")
+        val cleanB = b.replace(stripCompareRegex, "")
+        if (cleanA.isEmpty() && cleanB.isEmpty()) return 1f
+        if (cleanA.isEmpty() || cleanB.isEmpty()) return 0f
+        if (cleanA == cleanB) return 1f
+
+        val dist = levenshteinDistance(cleanA, cleanB)
+        val maxLen = max(cleanA.length, cleanB.length)
+        return (1f - dist.toFloat() / maxLen.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private fun levenshteinDistance(s1: String, s2: String): Int {
+        val len1 = s1.length
+        val len2 = s2.length
+        val prev = IntArray(len2 + 1) { it }
+        val curr = IntArray(len2 + 1)
+
+        for (i in 1..len1) {
+            curr[0] = i
+            for (j in 1..len2) {
+                val cost = if (s1[i - 1] == s2[j - 1]) 0 else 1
+                curr[j] = min(
+                    min(curr[j - 1] + 1, prev[j] + 1),
+                    prev[j - 1] + cost
+                )
+            }
+            for (j in 0..len2) {
+                prev[j] = curr[j]
+            }
+        }
+        return prev[len2]
+    }
+
+    fun consolidateFrameObservations(
+        observations: List<FrameObservation>,
+        config: OcrScanConfig
+    ): List<SubtitleCue> {
+        val nonEmpty = observations.filter { it.normalizedText.isNotBlank() }
+        if (nonEmpty.isEmpty()) return emptyList()
+
+        val clusters = mutableListOf<MutableList<FrameObservation>>()
+        val maxGapMs = config.sampleIntervalMs * 2L + 100L
+
+        for (obs in nonEmpty) {
+            val currentCluster = clusters.lastOrNull()
+            if (currentCluster == null) {
+                clusters.add(mutableListOf(obs))
+                continue
+            }
+
+            val lastObs = currentCluster.last()
+            val gapMs = obs.timestampMs - lastObs.timestampMs
+            val representative = selectRepresentativeText(currentCluster)
+            val sim = similarityRatio(representative, obs.normalizedText)
+
+            if (gapMs <= maxGapMs && sim >= config.similarityThreshold) {
+                currentCluster.add(obs)
+            } else {
+                clusters.add(mutableListOf(obs))
+            }
+        }
+
+        val rawCues = clusters.mapNotNull { cluster ->
+            val bestText = selectRepresentativeText(cluster)
+            if (bestText.isBlank()) return@mapNotNull null
+
+            val startMs = cluster.first().timestampMs
+            val endMs = cluster.last().timestampMs + config.sampleIntervalMs
+            val durationMs = endMs - startMs
+            if (durationMs < config.minCueDurationMs) {
+                return@mapNotNull null
+            }
+
+            SubtitleCue(
+                index = 0,
+                startMs = startMs,
+                endMs = endMs,
+                text = bestText
+            )
+        }
+
+        if (rawCues.isEmpty()) return emptyList()
+
+        // Bridge short OCR blinks for identical text and clamp overlaps
+        val merged = mutableListOf<SubtitleCue>()
+        for (cue in rawCues) {
+            val prev = merged.lastOrNull()
+            if (prev != null &&
+                similarityRatio(prev.text, cue.text) >= 0.9f &&
+                (cue.startMs - prev.endMs) <= config.sampleIntervalMs + 180L
+            ) {
+                val chosenText = if (countChineseChars(cue.text) > countChineseChars(prev.text)) {
+                    cue.text
+                } else {
+                    prev.text
+                }
+                merged[merged.lastIndex] = prev.copy(
+                    endMs = max(prev.endMs, cue.endMs),
+                    text = chosenText
+                )
+            } else {
+                val safeStart = if (prev != null && cue.startMs < prev.endMs) {
+                    prev.endMs
+                } else {
+                    cue.startMs
+                }
+                if (cue.endMs > safeStart) {
+                    merged.add(cue.copy(startMs = safeStart))
+                }
+            }
+        }
+
+        return merged.mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
+    }
+
+    private fun selectRepresentativeText(cluster: List<FrameObservation>): String {
+        val counts = linkedMapOf<String, Int>()
+        for (obs in cluster) {
+            counts[obs.normalizedText] = (counts[obs.normalizedText] ?: 0) + 1
+        }
+        return counts.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, Int>> { it.value }
+                    .thenByDescending { countChineseChars(it.key) }
+                    .thenByDescending { it.key.length }
+            )
+            .firstOrNull()?.key.orEmpty()
+    }
+}
+
+object SrtFormatter {
+
+    fun formatTimecode(ms: Long): String {
+        val safeMs = ms.coerceAtLeast(0L)
+        val hours = safeMs / 3_600_000L
+        val minutes = (safeMs % 3_600_000L) / 60_000L
+        val seconds = (safeMs % 60_000L) / 1_000L
+        val millis = safeMs % 1_000L
+        return String.format(
+            Locale.US,
+            "%02d:%02d:%02d,%03d",
+            hours,
+            minutes,
+            seconds,
+            millis
+        )
+    }
+
+    fun formatCompactTime(ms: Long): String {
+        val safeMs = ms.coerceAtLeast(0L)
+        val totalSeconds = safeMs / 1_000L
+        val hours = totalSeconds / 3_600L
+        val minutes = (totalSeconds % 3_600L) / 60L
+        val seconds = totalSeconds % 60L
+        val tenths = (safeMs % 1_000L) / 100L
+        return if (hours > 0) {
+            String.format(Locale.US, "%d:%02d:%02d.%d", hours, minutes, seconds, tenths)
+        } else {
+            String.format(Locale.US, "%02d:%02d.%d", minutes, seconds, tenths)
+        }
+    }
+
+    fun toSrt(cues: List<SubtitleCue>): String {
+        if (cues.isEmpty()) return ""
+        return cues
+            .sortedBy { it.startMs }
+            .mapIndexed { idx, cue ->
+                val num = idx + 1
+                val start = formatTimecode(cue.startMs)
+                val end = formatTimecode(cue.endMs.coerceAtLeast(cue.startMs + 100L))
+                "$num\n$start --> $end\n${cue.text.trim()}"
+            }
+            .joinToString("\n\n") + "\n"
+    }
+}

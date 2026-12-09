@@ -1,0 +1,34 @@
+<resources>
+    <string name="app_name">HanSub</string>
+    <string name="studio_tab_title">Trích xuất</string>
+    <string name="history_tab_title">Dự án</string>
+    <string name="hero_title">Tách phụ đề cứng tiếng Trung</string>
+    <string name="hero_subtitle">Chọn video, kéo khung căn chỉnh vùng phụ đề trực tiếp trên trình phát và xuất tệp .SRT chuẩn thời gian.</string>
+    <string name="pick_video_gallery">Chọn video từ thư viện</string>
+    <string name="pick_video_files">Mở từ trình duyệt tệp</string>
+    <string name="change_video">Đổi video</string>
+    <string name="roi_align_hint">Kéo khung hoặc 4 góc để khớp vùng chữ Trung</string>
+    <string name="roi_preset_bottom">Dưới chuẩn</string>
+    <string name="roi_preset_low">Sát đáy</string>
+    <string name="roi_preset_top">Phía trên</string>
+    <string name="roi_preset_full">Toàn khung</string>
+    <string name="test_frame_ocr">Quét thử khung này</string>
+    <string name="start_ocr_scan">Bắt đầu tách phụ đề OCR</string>
+    <string name="stop_ocr_scan">Dừng quét</string>
+    <string name="export_srt">Xuất .SRT</string>
+    <string name="share_srt">Chia sẻ</string>
+    <string name="copy_srt">Sao chép</string>
+    <string name="empty_cues_title">Chưa có dòng phụ đề</string>
+    <string name="empty_cues_hint">Hãy căn chỉnh khung màu cam vào vùng phụ đề trên video, nhấn \"Quét thử khung này\" để kiểm tra độ nét rồi nhấn \"Bắt đầu tách phụ đề OCR\".</string>
+    <string name="empty_history_title">Chưa có dự án đã lưu</string>
+    <string name="empty_history_hint">Các phiên tách phụ đề của bạn sẽ được lưu cục bộ tại đây để chỉnh sửa lại và xuất SRT bất kỳ lúc nào.</string>
+    <string name="cd_hero_banner">Minh họa không gian tách phụ đề tiếng Trung</string>
+    <string name="cd_play_pause">Phát hoặc tạm dừng video</string>
+    <string name="cd_step_back">Lùi 1 giây</string>
+    <string name="cd_step_forward">Tua 1 giây</string>
+    <string name="cd_edit_cue">Chỉnh sửa câu phụ đề</string>
+    <string name="cd_delete_cue">Xóa câu phụ đề</string>
+    <string name="cd_merge_cue">Gộp với câu tiếp theo</string>
+    <string name="cd_delete_project">Xóa dự án</string>
+    <string name="cd_seek_cue">Nhảy tới thời điểm câu phụ đề</string>
+</resources>
