@@ -145,6 +145,7 @@ fun ChatGptWebAutomationDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
             dismissOnBackPress = true,
             dismissOnClickOutside = false
         )
@@ -447,12 +448,81 @@ private fun buildAutomationScript(prompt: String): String {
                        document.querySelector('form button[type="submit"]');
             }
 
+            function isPromptOrChrome(el, t) {
+                if (!el || !t) return true;
+                if (el.querySelector('#prompt-textarea, textarea, form')) return true;
+                if (t.includes('PHỤ ĐỀ GỐC CẦN DỊCH') || t.includes('QUY TẮC BẮT BUỘC')) return true;
+                return false;
+            }
+
             function getAssistantElements() {
-                var md = document.querySelectorAll('[data-message-author-role="assistant"] .markdown');
-                if (md.length > 0) return md;
-                var roles = document.querySelectorAll('[data-message-author-role="assistant"]');
-                if (roles.length > 0) return roles;
-                return document.querySelectorAll('article[data-testid*="conversation-turn"] .markdown');
+                var selectors = [
+                    '[data-message-author-role="assistant"] .markdown',
+                    '[data-message-author-role="assistant"]',
+                    '[data-turn="assistant"] .markdown',
+                    '[data-turn="assistant"]',
+                    'article[data-testid*="conversation-turn"] .markdown',
+                    'article[data-testid*="conversation-turn"]',
+                    'main .markdown',
+                    '[class*="markdown"]',
+                    '[class*="prose"]'
+                ];
+                for (var s = 0; s < selectors.length; s++) {
+                    var found = document.querySelectorAll(selectors[s]);
+                    var filtered = [];
+                    for (var i = 0; i < found.length; i++) {
+                        var t = (found[i].innerText || found[i].textContent || '').trim();
+                        if (!isPromptOrChrome(found[i], t)) {
+                            filtered.push(found[i]);
+                        }
+                    }
+                    if (filtered.length > 0) return filtered;
+                }
+                return [];
+            }
+
+            function findFallbackTranslationText() {
+                var candidates = document.querySelectorAll('article, section, [class*="markdown"], [class*="prose"], div');
+                var bestText = '';
+                var bestScore = 0;
+                for (var i = 0; i < candidates.length; i++) {
+                    var el = candidates[i];
+                    var t = (el.innerText || '').trim();
+                    if (t.length < 6) continue;
+                    if (isPromptOrChrome(el, t)) continue;
+                    var matches = t.match(/\[\d+\]/g);
+                    var count = matches ? matches.length : 0;
+                    if (count > bestScore || (count === bestScore && count > 0 && t.length < bestText.length)) {
+                        bestScore = count;
+                        bestText = t;
+                    }
+                }
+                if (bestScore > 0) return bestText;
+
+                var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+                var marker = 'PHỤ ĐỀ GỐC CẦN DỊCH:';
+                var markerPos = bodyText.lastIndexOf(marker);
+                if (markerPos >= 0) {
+                    var afterPrompt = bodyText.substring(markerPos + marker.length);
+                    var lines = afterPrompt.split('\n');
+                    var replyLines = [];
+                    var seenNonChinese = false;
+                    for (var k = 0; k < lines.length; k++) {
+                        var ln = lines[k].trim();
+                        if (!ln) continue;
+                        if (ln.includes('Hỏi ChatGPT') || ln.includes('Ask anything') || ln === 'Đăng nhập') continue;
+                        if (/\[\d+\]/.test(ln) && !/[\u4E00-\u9FFF]/.test(ln)) {
+                            seenNonChinese = true;
+                        }
+                        if (seenNonChinese) {
+                            replyLines.push(ln);
+                        }
+                    }
+                    if (replyLines.length > 0) {
+                        return replyLines.join('\n');
+                    }
+                }
+                return '';
             }
 
             function isGenerating() {
@@ -480,7 +550,6 @@ private fun buildAutomationScript(prompt: String): String {
                         window.__hansubSent = true;
                         HanSubBridge.onStatus('SENT', 'Đã gửi Prompt! Đang chờ ChatGPT dịch...');
                     } else {
-                        // Try Enter key fallback
                         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                         window.__hansubSent = true;
                         HanSubBridge.onStatus('SENT', 'Đã gửi Prompt! Đang chờ ChatGPT dịch...');
@@ -490,11 +559,27 @@ private fun buildAutomationScript(prompt: String): String {
             };
 
             window.__hansubExtractNow = function(force) {
+                var text = '';
                 var assistantEls = getAssistantElements();
-                if (assistantEls.length === 0) return false;
-                if (!force && assistantEls.length <= window.__hansubInitialAssistantCount) return false;
-                var lastEl = assistantEls[assistantEls.length - 1];
-                var text = (lastEl.innerText || lastEl.textContent || '').trim();
+                if (assistantEls.length > 0 && (force || assistantEls.length > window.__hansubInitialAssistantCount)) {
+                    for (var i = assistantEls.length - 1; i >= 0; i--) {
+                        var candidate = (assistantEls[i].innerText || assistantEls[i].textContent || '').trim();
+                        if (/\[\d+\]/.test(candidate)) {
+                            text = candidate;
+                            break;
+                        }
+                    }
+                    if (!text && force) {
+                        var lastEl = assistantEls[assistantEls.length - 1];
+                        text = (lastEl.innerText || lastEl.textContent || '').trim();
+                    }
+                }
+                if (!text || !/\[\d+\]/.test(text)) {
+                    var fallbackText = findFallbackTranslationText();
+                    if (fallbackText) {
+                        text = fallbackText;
+                    }
+                }
                 if (!text) return false;
                 if (force) {
                     window.__hansubDelivered = true;

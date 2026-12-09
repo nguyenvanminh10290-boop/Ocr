@@ -42,18 +42,13 @@ object MasterPromptBuilder {
             appendLine("QUY TẮC BẮT BUỘC:")
             appendLine("1. Dịch ĐẦY ĐỦ và ĐÚNG THỨ TỰ từ [1] đến [${cues.size}]. Tuyệt đối KHÔNG gộp dòng, KHÔNG tách dòng, KHÔNG bỏ sót bất kỳ số nào.")
             appendLine("2. Tự động suy luận và sửa ngầm các lỗi chính tả nhỏ do OCR tiếng Trung dựa vào ngữ cảnh câu trước và câu sau.")
-            appendLine("3. CHỈ trả về danh sách kết quả theo đúng định dạng `[số] Bản dịch tiếng Việt` (mỗi dòng 1 câu), KHÔNG viết thêm lời chào, giải thích hay ghi chú nào khác.")
+            appendLine("3. Mỗi dòng kết quả BẮT BUỘC xuống dòng riêng theo định dạng `[số] Bản dịch tiếng Việt`, KHÔNG gộp nhiều số vào cùng một đoạn và KHÔNG viết lời chào/giải thích.")
             appendLine()
             appendLine("PHỤ ĐỀ GỐC CẦN DỊCH:")
             append(linesBlock)
         }
     }
 
-    /**
-     * Builds a ChatGPT Web URL (`https://chatgpt.com/?q=...`) that works without login.
-     * If the encoded URL fits safely in browser limits, it pre-fills the Master Prompt
-     * directly in ChatGPT Web; otherwise falls back to base URL while clipboard holds the prompt.
-     */
     fun buildChatGptWebUrl(fullPrompt: String): Pair<String, Boolean> {
         val encoded = Uri.encode(fullPrompt)
         val candidate = "https://chatgpt.com/?q=$encoded"
@@ -68,6 +63,7 @@ object MasterPromptBuilder {
 object TranslationParser {
 
     private val codeFenceRegex = Regex("^```[a-zA-Z]*\\s*|\\s*```$", RegexOption.MULTILINE)
+    private val inlineBracketRegex = Regex("\\[#?(\\d+)]")
     private val indexedLineRegex = Regex("^\\s*(?:\\[?#?(\\d+)]?|(\\d+)[.):：\\-])\\s+(.+?)\\s*$")
     private val srtTimestampRegex = Regex("^\\d{2}:\\d{2}:\\d{2},\\d{3}\\s*-->\\s*\\d{2}:\\d{2}:\\d{2},\\d{3}.*$")
 
@@ -84,7 +80,7 @@ object TranslationParser {
             .replace(codeFenceRegex, "")
             .trim()
 
-        // 1. Check if user pasted full SRT blocks back from ChatGPT
+        // 1. Full SRT blocks if present
         if (srtTimestampRegex.containsMatchIn(cleaned)) {
             val srtMap = parseSrtBlocksToIndexMap(cleaned)
             if (srtMap.isNotEmpty()) {
@@ -92,7 +88,41 @@ object TranslationParser {
             }
         }
 
-        // 2. Parse `[1] text`, `[#1] text`, `1. text`, `1: text`, `1) text`
+        // 2. Inline or line-based `[N]` markers (handles ChatGPT flowing `[116] ... [117] ... [118] ...` in one paragraph)
+        val bracketMatches = inlineBracketRegex.findAll(cleaned).toList()
+        if (bracketMatches.isNotEmpty()) {
+            val validIndices = cues.map { it.index }.toHashSet()
+            val relevantMatches = bracketMatches.filter {
+                val n = it.groupValues[1].toIntOrNull()
+                n != null && n in validIndices
+            }
+            if (relevantMatches.isNotEmpty()) {
+                val inlineMap = linkedMapOf<Int, String>()
+                for (i in relevantMatches.indices) {
+                    val match = relevantMatches[i]
+                    val num = match.groupValues[1].toIntOrNull() ?: continue
+                    val start = match.range.last + 1
+                    val end = if (i < relevantMatches.lastIndex) {
+                        relevantMatches[i + 1].range.first
+                    } else {
+                        cleaned.length
+                    }
+                    if (end > start) {
+                        val body = cleaned.substring(start, end)
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                        if (body.isNotBlank()) {
+                            inlineMap[num] = body
+                        }
+                    }
+                }
+                if (inlineMap.isNotEmpty()) {
+                    return applyIndexMap(cues, inlineMap)
+                }
+            }
+        }
+
+        // 3. Numbered lines like `1. text`, `1: text`, `1) text`
         val lines = cleaned.lines().map { it.trim() }.filter { it.isNotBlank() }
         val indexMap = linkedMapOf<Int, String>()
         var lastMatchedIndex: Int? = null
@@ -107,7 +137,6 @@ object TranslationParser {
                     lastMatchedIndex = num
                 }
             } else if (lastMatchedIndex != null && indexMap.containsKey(lastMatchedIndex)) {
-                // Continuation of previous numbered line
                 indexMap[lastMatchedIndex] = "${indexMap[lastMatchedIndex]} $line".trim()
             }
         }
@@ -116,7 +145,7 @@ object TranslationParser {
             return applyIndexMap(cues, indexMap)
         }
 
-        // 3. Fallback: plain line-by-line mapping when ChatGPT omits numbers
+        // 4. Plain line-by-line fallback
         val fallbackMap = linkedMapOf<Int, String>()
         lines.take(cues.size).forEachIndexed { idx, line ->
             fallbackMap[cues[idx].index] = line

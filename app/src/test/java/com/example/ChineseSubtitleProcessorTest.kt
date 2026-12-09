@@ -113,6 +113,20 @@ class ChineseSubtitleProcessorTest {
     }
 
     @Test
+    fun parserExtractsInlineParagraphMarkersFromChatGptMobile() {
+        val cues = (116..119).map { idx ->
+            SubtitleCue(id = "$idx", index = idx, startMs = idx * 1000L, endMs = (idx + 1) * 1000L, text = "中文$idx")
+        }
+        val inlineReply = "[116] ngay giữa có [117] ngọc bạch ngọc Hòa Điền. [118] Ngoài ra, phía sau còn có [119] núm xoay pha lê."
+        val applied = TranslationParser.parseAndApply(inlineReply, cues)
+        assertEquals(4, applied.matchedCount)
+        assertEquals("ngay giữa có", applied.updatedCues[0].translatedText)
+        assertEquals("ngọc bạch ngọc Hòa Điền.", applied.updatedCues[1].translatedText)
+        assertEquals("Ngoài ra, phía sau còn có", applied.updatedCues[2].translatedText)
+        assertEquals("núm xoay pha lê.", applied.updatedCues[3].translatedText)
+    }
+
+    @Test
     fun subtitleRoiRotationMappingMapsDisplayBottomToCodedEdge() {
         val bottom = SubtitleRoi(left = 0.1f, top = 0.8f, right = 0.9f, bottom = 0.95f)
         val coded90 = BitmapSubtitleProcessor.mapDisplayRoiToCoded(bottom, 90)
