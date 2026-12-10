@@ -32,6 +32,7 @@
     <string name="cd_delete_project">Xóa dự án</string>
     <string name="cd_seek_cue">Nhảy tới thời điểm câu phụ đề</string>
     <string name="dubbing_tab_title">Lồng tiếng AI</string>
+    <string name="editor_tab_title">Dựng video</string>
     <string name="dubbing_generate_action">Tạo lồng tiếng AI</string>
     <string name="dubbing_retry_action">Thử lại</string>
     <string name="dubbing_save_audio">Lưu file audio (.mp3)</string>

@@ -36,6 +36,7 @@ import java.util.UUID
 
 enum class AppTab {
     STUDIO,
+    EDITOR,
     DUBBING,
     HISTORY
 }

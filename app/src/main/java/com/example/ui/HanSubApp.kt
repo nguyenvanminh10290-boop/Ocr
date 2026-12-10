@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Subtitles
 import androidx.compose.material3.Badge
@@ -109,6 +111,7 @@ import com.example.ui.components.DubbingScreen
 import com.example.ui.components.ProjectsHistoryScreen
 import com.example.ui.components.SubtitleCueCard
 import com.example.ui.components.TranslateMasterPromptSheet
+import com.example.ui.components.VideoEditorScreen
 import com.example.ui.components.VideoRoiPreviewPanel
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberLight
@@ -130,10 +133,12 @@ import kotlin.math.roundToInt
 @Composable
 fun HanSubApp(
     viewModel: HanSubViewModel = viewModel(),
-    dubbingViewModel: DubbingViewModel = viewModel()
+    dubbingViewModel: DubbingViewModel = viewModel(),
+    editorViewModel: VideoEditorViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val dubbingUiState by dubbingViewModel.uiState.collectAsStateWithLifecycle()
+    val editorUiState by editorViewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -176,6 +181,34 @@ fun HanSubApp(
         }
     )
 
+    val editorPickVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+        onResult = { uri ->
+            uri?.let { editorViewModel.onPickVideoUri(it) }
+        }
+    )
+
+    val editorPickSrtLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+        onResult = { uri ->
+            uri?.let { editorViewModel.loadSrtFromUri(it) }
+        }
+    )
+
+    val editorImportFontLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+        onResult = { uri ->
+            uri?.let { editorViewModel.importCustomFontUri(it) }
+        }
+    )
+
+    val editorExportVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4"),
+        onResult = { uri ->
+            uri?.let { editorViewModel.exportEditedVideo(it) }
+        }
+    )
+
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage
         if (msg != null) {
@@ -192,7 +225,35 @@ fun HanSubApp(
         }
     }
 
-    if (uiState.activeTab == AppTab.HISTORY || uiState.activeTab == AppTab.DUBBING) {
+    LaunchedEffect(editorUiState.snackbarMessage) {
+        val msg = editorUiState.snackbarMessage
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg)
+            editorViewModel.consumeSnackbar()
+        }
+    }
+
+    LaunchedEffect(uiState.activeTab, uiState.videoUri, uiState.cues) {
+        if (uiState.activeTab == AppTab.EDITOR) {
+            if (viewModel.player.isPlaying) {
+                viewModel.player.pause()
+            }
+            if (uiState.videoUri != null && editorUiState.videoUri == null) {
+                editorViewModel.syncFromStudio(
+                    videoUri = uiState.videoUri,
+                    videoTitle = uiState.videoTitle,
+                    durationMs = uiState.durationMs,
+                    aspectRatio = uiState.videoAspectRatio,
+                    studioCues = uiState.cues
+                )
+            }
+        }
+    }
+
+    if (uiState.activeTab == AppTab.HISTORY ||
+        uiState.activeTab == AppTab.DUBBING ||
+        uiState.activeTab == AppTab.EDITOR
+    ) {
         BackHandler {
             viewModel.selectTab(AppTab.STUDIO)
         }
@@ -319,7 +380,7 @@ fun HanSubApp(
                                     contentDescription = stringResource(R.string.studio_tab_title)
                                 )
                             },
-                            label = { Text(stringResource(R.string.studio_tab_title)) },
+                            label = { Text(stringResource(R.string.studio_tab_title), maxLines = 1) },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = AmberPrimary,
                                 selectedTextColor = AmberLight,
@@ -330,6 +391,25 @@ fun HanSubApp(
                             modifier = Modifier.testTag("nav_studio_tab")
                         )
                         NavigationBarItem(
+                            selected = uiState.activeTab == AppTab.EDITOR,
+                            onClick = { viewModel.selectTab(AppTab.EDITOR) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (uiState.activeTab == AppTab.EDITOR) Icons.Filled.Movie else Icons.Outlined.Movie,
+                                    contentDescription = stringResource(R.string.editor_tab_title)
+                                )
+                            },
+                            label = { Text(stringResource(R.string.editor_tab_title), maxLines = 1) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = AmberPrimary,
+                                selectedTextColor = AmberLight,
+                                indicatorColor = AmberContainer,
+                                unselectedIconColor = TextMuted,
+                                unselectedTextColor = TextMuted
+                            ),
+                            modifier = Modifier.testTag("nav_editor_tab")
+                        )
+                        NavigationBarItem(
                             selected = uiState.activeTab == AppTab.DUBBING,
                             onClick = { viewModel.selectTab(AppTab.DUBBING) },
                             icon = {
@@ -338,7 +418,7 @@ fun HanSubApp(
                                     contentDescription = stringResource(R.string.dubbing_tab_title)
                                 )
                             },
-                            label = { Text(stringResource(R.string.dubbing_tab_title)) },
+                            label = { Text(stringResource(R.string.dubbing_tab_title), maxLines = 1) },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = JadeSecondary,
                                 selectedTextColor = JadeSecondary,
@@ -367,7 +447,7 @@ fun HanSubApp(
                                     )
                                 }
                             },
-                            label = { Text(stringResource(R.string.history_tab_title)) },
+                            label = { Text(stringResource(R.string.history_tab_title), maxLines = 1) },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = AmberPrimary,
                                 selectedTextColor = AmberLight,
@@ -405,6 +485,18 @@ fun HanSubApp(
                             modifier = Modifier.testTag("rail_studio_tab")
                         )
                         NavigationRailItem(
+                            selected = uiState.activeTab == AppTab.EDITOR,
+                            onClick = { viewModel.selectTab(AppTab.EDITOR) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (uiState.activeTab == AppTab.EDITOR) Icons.Filled.Movie else Icons.Outlined.Movie,
+                                    contentDescription = stringResource(R.string.editor_tab_title)
+                                )
+                            },
+                            label = { Text(stringResource(R.string.editor_tab_title)) },
+                            modifier = Modifier.testTag("rail_editor_tab")
+                        )
+                        NavigationRailItem(
                             selected = uiState.activeTab == AppTab.DUBBING,
                             onClick = { viewModel.selectTab(AppTab.DUBBING) },
                             icon = {
@@ -437,6 +529,71 @@ fun HanSubApp(
                             projects = uiState.savedProjects,
                             onOpenProject = { viewModel.openSavedProject(it) },
                             onDeleteProject = { viewModel.deleteSavedProject(it) },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    AppTab.EDITOR -> {
+                        VideoEditorScreen(
+                            uiState = editorUiState,
+                            videoPlayer = editorViewModel.videoPlayer,
+                            studioHasVideo = uiState.videoUri != null,
+                            studioCueCount = uiState.cues.size,
+                            onImportFromStudio = {
+                                editorViewModel.syncFromStudio(
+                                    videoUri = uiState.videoUri,
+                                    videoTitle = uiState.videoTitle,
+                                    durationMs = uiState.durationMs,
+                                    aspectRatio = uiState.videoAspectRatio,
+                                    studioCues = uiState.cues
+                                )
+                            },
+                            onPickVideo = {
+                                editorPickVideoLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                )
+                            },
+                            onPickSrtFile = {
+                                editorPickSrtLauncher.launch(
+                                    arrayOf("application/x-subrip", "text/plain", "*/*")
+                                )
+                            },
+                            onImportTtfFont = {
+                                editorImportFontLauncher.launch(
+                                    arrayOf("font/ttf", "font/otf", "application/x-font-ttf", "application/octet-stream", "*/*")
+                                )
+                            },
+                            onTogglePlayPause = editorViewModel::togglePlayPause,
+                            onSeekTo = editorViewModel::seekTo,
+                            onStepTimeline = editorViewModel::stepTimeline,
+                            onSelectAndSeekCue = editorViewModel::selectAndSeekToCue,
+                            onSelectToolTab = editorViewModel::selectToolTab,
+                            onUpdateCueText = editorViewModel::updateCueText,
+                            onUpdatePosition = editorViewModel::updateSubtitlePosition,
+                            onUpdateScale = editorViewModel::updateSubtitleScale,
+                            onUpdateAlign = editorViewModel::updateSubtitleAlign,
+                            onSelectFont = editorViewModel::selectFont,
+                            onDeleteCustomFont = editorViewModel::deleteCustomFont,
+                            onSelectTemplate = editorViewModel::selectTemplate,
+                            onSelectCustomTextColor = editorViewModel::setCustomTextColor,
+                            onScopeChange = editorViewModel::setVoiceApplyScope,
+                            onAssignVoice = editorViewModel::assignVoice,
+                            onApplyVoiceToAll = editorViewModel::applySelectedCueVoiceToAll,
+                            onAssignSpeed = editorViewModel::assignSpeed,
+                            onApplySpeedToAll = editorViewModel::applySelectedCueSpeedToAll,
+                            onConcurrencyChange = editorViewModel::setConcurrencyThreads,
+                            onRefreshVoices = editorViewModel::refreshVoices,
+                            onSynthesizeSelectedCue = editorViewModel::synthesizeSelectedCue,
+                            onSynthesizeAllCues = editorViewModel::synthesizeAllCues,
+                            onCancelSynthesis = editorViewModel::cancelSynthesis,
+                            onPlayCueAudio = editorViewModel::playCueAudio,
+                            onOriginalVolumeChange = editorViewModel::setOriginalAudioVolume,
+                            onDubbingVolumeChange = editorViewModel::setDubbingAudioVolume,
+                            onToggleVoiceSync = editorViewModel::setVoiceoverSyncEnabled,
+                            onExportVideoClick = {
+                                editorExportVideoLauncher.launch(editorViewModel.suggestedExportVideoName())
+                            },
+                            onCancelExport = editorViewModel::cancelExport,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -478,6 +635,16 @@ fun HanSubApp(
                     }
 
                     AppTab.STUDIO -> {
+                        val openCapCutEditor: () -> Unit = {
+                            editorViewModel.syncFromStudio(
+                                videoUri = uiState.videoUri,
+                                videoTitle = uiState.videoTitle,
+                                durationMs = uiState.durationMs,
+                                aspectRatio = uiState.videoAspectRatio,
+                                studioCues = uiState.cues
+                            )
+                            viewModel.selectTab(AppTab.EDITOR)
+                        }
                         if (uiState.videoUri == null) {
                             EmptyStudioHero(
                                 onPickFromGallery = openGalleryPicker,
@@ -491,6 +658,7 @@ fun HanSubApp(
                                 viewModel = viewModel,
                                 onEditCue = { editingCue = it },
                                 onOpenTranslate = { showTranslateSheet = true },
+                                onOpenCapCutEditor = openCapCutEditor,
                                 onExportSrt = triggerSrtExport,
                                 onShareSrt = triggerSrtShare,
                                 onCopySrt = triggerSrtCopy,
@@ -503,6 +671,7 @@ fun HanSubApp(
                                 viewModel = viewModel,
                                 onEditCue = { editingCue = it },
                                 onOpenTranslate = { showTranslateSheet = true },
+                                onOpenCapCutEditor = openCapCutEditor,
                                 onExportSrt = triggerSrtExport,
                                 onShareSrt = triggerSrtShare,
                                 onCopySrt = triggerSrtCopy,
@@ -755,6 +924,7 @@ private fun CompactStudioWorkspace(
     viewModel: HanSubViewModel,
     onEditCue: (SubtitleCue) -> Unit,
     onOpenTranslate: () -> Unit,
+    onOpenCapCutEditor: () -> Unit,
     onExportSrt: () -> Unit,
     onShareSrt: () -> Unit,
     onCopySrt: () -> Unit,
@@ -812,7 +982,8 @@ private fun CompactStudioWorkspace(
                     CuesSectionHeader(
                         cueCount = uiState.cues.size,
                         hasVietnamese = uiState.hasVietnameseTranslation,
-                        onOpenTranslate = onOpenTranslate
+                        onOpenTranslate = onOpenTranslate,
+                        onOpenCapCutEditor = onOpenCapCutEditor
                     )
                 }
 
@@ -851,6 +1022,7 @@ private fun WideStudioWorkspace(
     viewModel: HanSubViewModel,
     onEditCue: (SubtitleCue) -> Unit,
     onOpenTranslate: () -> Unit,
+    onOpenCapCutEditor: () -> Unit,
     onExportSrt: () -> Unit,
     onShareSrt: () -> Unit,
     onCopySrt: () -> Unit,
@@ -910,7 +1082,8 @@ private fun WideStudioWorkspace(
             CuesSectionHeader(
                 cueCount = uiState.cues.size,
                 hasVietnamese = uiState.hasVietnameseTranslation,
-                onOpenTranslate = onOpenTranslate
+                onOpenTranslate = onOpenTranslate,
+                onOpenCapCutEditor = onOpenCapCutEditor
             )
 
             LazyColumn(
@@ -1124,7 +1297,8 @@ private fun OcrScanControlCard(
 private fun CuesSectionHeader(
     cueCount: Int,
     hasVietnamese: Boolean,
-    onOpenTranslate: () -> Unit
+    onOpenTranslate: () -> Unit,
+    onOpenCapCutEditor: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -1179,6 +1353,30 @@ private fun CuesSectionHeader(
                 } else {
                     "Dịch sang Tiếng Việt bằng ChatGPT Web (Không cần đăng nhập)"
                 },
+                style = MaterialTheme.typography.labelLarge
+            )
+        }
+
+        FilledTonalButton(
+            onClick = onOpenCapCutEditor,
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = JadeContainer,
+                contentColor = JadeSecondary
+            ),
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("open_capcut_editor_from_studio_button")
+        ) {
+            Icon(
+                imageVector = Icons.Default.MovieCreation,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Dựng Video trực tiếp (Vị trí, Font .TTF, Mẫu & Giọng từng câu)",
                 style = MaterialTheme.typography.labelLarge
             )
         }

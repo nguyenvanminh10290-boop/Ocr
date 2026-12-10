@@ -40,6 +40,10 @@ interface TtsRepository {
     suspend fun readSrtFileFromUri(context: Context, sourceUri: Uri): Result<Pair<String, String>> {
         return Result.failure(UnsupportedOperationException("Không hỗ trợ đọc tệp SRT."))
     }
+
+    suspend fun downloadAudioToFile(audioUrl: String, destinationFile: java.io.File): Result<java.io.File> {
+        return Result.failure(UnsupportedOperationException("Không hỗ trợ tải tệp audio cục bộ."))
+    }
 }
 
 class BackendTtsRepository(
@@ -184,6 +188,32 @@ class BackendTtsRepository(
                 throw IOException("Tệp phụ đề được chọn đang trống.")
             }
             name to content
+        }
+    }
+
+    override suspend fun downloadAudioToFile(
+        audioUrl: String,
+        destinationFile: java.io.File
+    ): Result<java.io.File> = withContext(ioDispatcher) {
+        if (!BackendUrlValidator.isValidAudioHttpsUrl(audioUrl)) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Liên kết audio không hợp lệ hoặc không sử dụng HTTPS.")
+            )
+        }
+        runNetworkCall {
+            destinationFile.parentFile?.mkdirs()
+            val request = Request.Builder().url(audioUrl).get().build()
+            okHttpClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw TtsHttpException(resp.code, "Không thể tải tệp âm thanh (HTTP ${resp.code}).")
+                }
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                if (bytes.isEmpty()) {
+                    throw IOException("Tệp âm thanh tải về bị rỗng.")
+                }
+                destinationFile.writeBytes(bytes)
+            }
+            destinationFile
         }
     }
 
