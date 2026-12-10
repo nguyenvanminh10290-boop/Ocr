@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.io.File
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -60,6 +61,8 @@ data class DubbingUiState(
     val jobState: DubbingJobState = DubbingJobState.Idle,
     val playbackState: AudioPlaybackUiState = AudioPlaybackUiState(),
     val isSavingAudio: Boolean = false,
+    val lastSavedSummary: String? = null,
+    val lastSaveError: String? = null,
     val snackbarMessage: String? = null
 ) {
     val selectedVoice: VoiceOption?
@@ -83,12 +86,36 @@ data class DubbingUiState(
             DubbingSourceMode.SUBTITLE_SRT -> succeededSrtUrls
         }
 
+    /**
+     * Prefers cached local MP3 file paths when available so saving/exporting never fails
+     * even if backend temporary HTTPS links expire or network drops.
+     */
+    val activeAudioSources: List<String>
+        get() = when (sourceMode) {
+            DubbingSourceMode.MANUAL_TEXT -> {
+                val ok = jobState as? DubbingJobState.Succeeded ?: return emptyList()
+                val local = ok.localAudioPath?.takeIf { File(it).exists() && File(it).length() > 0L }
+                listOf(local ?: ok.audioUrl)
+            }
+            DubbingSourceMode.SUBTITLE_SRT -> {
+                srtCues.mapNotNull { cue ->
+                    val ok = cue.state as? CueDubbingState.Succeeded ?: return@mapNotNull null
+                    val local = ok.localAudioPath?.takeIf { File(it).exists() && File(it).length() > 0L }
+                    local ?: ok.audioUrl
+                }
+            }
+        }
+
     val failedSrtCount: Int
         get() = srtCues.count { it.state is CueDubbingState.Failed }
 }
 
 private sealed interface SingleSynthesisOutcome {
-    data class Success(val jobId: String, val audioUrl: String) : SingleSynthesisOutcome
+    data class Success(
+        val jobId: String,
+        val audioUrl: String,
+        val localAudioPath: String? = null
+    ) : SingleSynthesisOutcome
     data class Failure(val message: String) : SingleSynthesisOutcome
 }
 
@@ -97,6 +124,7 @@ class DubbingCoordinator(
     private val repository: TtsRepository,
     private val audioPlayer: TtsAudioPlayer,
     private val pollingConfig: TtsPollingConfig = TtsPollingConfig(),
+    private val cacheDirProvider: () -> File? = { null },
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val _uiState = MutableStateFlow(DubbingUiState())
@@ -305,6 +333,7 @@ class DubbingCoordinator(
                 voiceId = voice.id,
                 language = state.language,
                 speed = state.speechSpeed,
+                cachePrefix = "cue_${cuePosition}",
                 onStatusPoll = { status, _, _ ->
                     val cueState = if (status == TtsJobStatus.PROCESSING) {
                         CueDubbingState.Processing
@@ -316,7 +345,10 @@ class DubbingCoordinator(
             )
             when (outcome) {
                 is SingleSynthesisOutcome.Success -> {
-                    updateCueState(cuePosition, CueDubbingState.Succeeded(outcome.audioUrl))
+                    updateCueState(
+                        cuePosition,
+                        CueDubbingState.Succeeded(outcome.audioUrl, outcome.localAudioPath)
+                    )
                     finalizeBatchStateAndLoadPlayer(autoPlay = false)
                 }
                 is SingleSynthesisOutcome.Failure -> {
@@ -364,6 +396,7 @@ class DubbingCoordinator(
                 voiceId = voice.id,
                 language = state.language,
                 speed = state.speechSpeed,
+                cachePrefix = "single",
                 onCreated = { jobId, initialStatus ->
                     _uiState.update {
                         it.copy(
@@ -397,12 +430,18 @@ class DubbingCoordinator(
                         it.copy(
                             jobState = DubbingJobState.Succeeded(
                                 jobId = outcome.jobId,
-                                audioUrl = outcome.audioUrl
+                                audioUrl = outcome.audioUrl,
+                                localAudioPath = outcome.localAudioPath
                             ),
+                            lastSavedSummary = null,
+                            lastSaveError = null,
                             snackbarMessage = "Đã tạo xong giọng đọc AI!"
                         )
                     }
-                    audioPlayer.loadAndPlay(outcome.audioUrl, _uiState.value.speechSpeed)
+                    audioPlayer.loadAndPlay(
+                        outcome.localAudioPath ?: outcome.audioUrl,
+                        _uiState.value.speechSpeed
+                    )
                 }
 
                 is SingleSynthesisOutcome.Failure -> {
@@ -501,6 +540,7 @@ class DubbingCoordinator(
                                 voiceId = voice.id,
                                 language = _uiState.value.language,
                                 speed = _uiState.value.speechSpeed,
+                                cachePrefix = "cue_$pos",
                                 onStatusPoll = { status, _, _ ->
                                     val nextCueState = if (status == TtsJobStatus.PROCESSING) {
                                         CueDubbingState.Processing
@@ -512,7 +552,10 @@ class DubbingCoordinator(
                             )
                             when (outcome) {
                                 is SingleSynthesisOutcome.Success -> {
-                                    updateCueState(pos, CueDubbingState.Succeeded(outcome.audioUrl))
+                                    updateCueState(
+                                        pos,
+                                        CueDubbingState.Succeeded(outcome.audioUrl, outcome.localAudioPath)
+                                    )
                                 }
                                 is SingleSynthesisOutcome.Failure -> {
                                     updateCueState(pos, CueDubbingState.Failed(outcome.message))
@@ -548,7 +591,12 @@ class DubbingCoordinator(
     private fun finalizeBatchStateAndLoadPlayer(autoPlay: Boolean) {
         val currentState = _uiState.value
         val cues = currentState.srtCues
-        val succeededUrls = cues.mapNotNull { (it.state as? CueDubbingState.Succeeded)?.audioUrl }
+        val succeededStates = cues.mapNotNull { it.state as? CueDubbingState.Succeeded }
+        val succeededUrls = succeededStates.map { it.audioUrl }
+        val playSources = succeededStates.map { s ->
+            val local = s.localAudioPath?.takeIf { File(it).exists() && File(it).length() > 0L }
+            local ?: s.audioUrl
+        }
         val failedCount = cues.count { it.state is CueDubbingState.Failed }
 
         if (succeededUrls.isEmpty()) {
@@ -578,11 +626,13 @@ class DubbingCoordinator(
                     succeededUrls = succeededUrls,
                     failedCues = failedCount
                 ),
+                lastSavedSummary = null,
+                lastSaveError = null,
                 snackbarMessage = summaryMessage
             )
         }
         if (autoPlay) {
-            audioPlayer.loadPlaylistAndPlay(succeededUrls, _uiState.value.speechSpeed)
+            audioPlayer.loadPlaylistAndPlay(playSources, _uiState.value.speechSpeed)
         }
     }
 
@@ -600,6 +650,7 @@ class DubbingCoordinator(
         voiceId: String,
         language: String,
         speed: Float,
+        cachePrefix: String = "tts",
         onCreated: (jobId: String, initialStatus: TtsJobStatus) -> Unit = { _, _ -> },
         onStatusPoll: (status: TtsJobStatus, attempt: Int, elapsedMs: Long) -> Unit = { _, _, _ -> }
     ): SingleSynthesisOutcome {
@@ -656,7 +707,15 @@ class DubbingCoordinator(
                                 "Máy chủ báo hoàn tất nhưng không trả về URL âm thanh HTTPS hợp lệ."
                             )
                         }
-                        return SingleSynthesisOutcome.Success(jobId = jobId, audioUrl = audioUrl)
+                        val cachedFile = cacheDirProvider()?.let { baseDir ->
+                            val outFile = File(File(baseDir, "dubbing_tts"), "${cachePrefix}_$jobId.mp3")
+                            repository.downloadAudioToFile(audioUrl, outFile).getOrNull()
+                        }
+                        return SingleSynthesisOutcome.Success(
+                            jobId = jobId,
+                            audioUrl = audioUrl,
+                            localAudioPath = cachedFile?.absolutePath
+                        )
                     }
 
                     TtsJobStatus.FAILED -> {
@@ -689,20 +748,24 @@ class DubbingCoordinator(
         val targetCue = cues[cuePosition]
         if (targetCue.state !is CueDubbingState.Succeeded) return
 
-        val succeededUrls = cues.mapNotNull { (it.state as? CueDubbingState.Succeeded)?.audioUrl }
+        val succeededSources = cues.mapNotNull { cue ->
+            val ok = cue.state as? CueDubbingState.Succeeded ?: return@mapNotNull null
+            val local = ok.localAudioPath?.takeIf { File(it).exists() && File(it).length() > 0L }
+            local ?: ok.audioUrl
+        }
         val trackOffset = cues.take(cuePosition).count { it.state is CueDubbingState.Succeeded }
 
         val playback = _uiState.value.playbackState
-        if (!playback.isLoaded || playback.trackCount != succeededUrls.size) {
-            audioPlayer.loadPlaylistAndPlay(succeededUrls, _uiState.value.speechSpeed)
+        if (!playback.isLoaded || playback.trackCount != succeededSources.size) {
+            audioPlayer.loadPlaylistAndPlay(succeededSources, _uiState.value.speechSpeed)
         }
         audioPlayer.jumpToTrack(trackOffset)
     }
 
     fun playAllSucceededSrtCues() {
-        val urls = _uiState.value.succeededSrtUrls
-        if (urls.isNotEmpty()) {
-            audioPlayer.loadPlaylistAndPlay(urls, _uiState.value.speechSpeed)
+        val sources = _uiState.value.activeAudioSources
+        if (sources.isNotEmpty()) {
+            audioPlayer.loadPlaylistAndPlay(sources, _uiState.value.speechSpeed)
         }
     }
 
@@ -732,32 +795,98 @@ class DubbingCoordinator(
 
     fun replayAudio() = audioPlayer.replay()
 
-    fun saveAudioToUri(context: Context, destinationUri: Uri) {
-        val urls = _uiState.value.activeDownloadableUrls
-        if (urls.isEmpty() || _uiState.value.isSavingAudio) return
+    fun saveAudioToMediaStore(context: Context, onFallbackSafRequired: () -> Unit = {}) {
+        val sources = _uiState.value.activeAudioSources
+        if (sources.isEmpty() || _uiState.value.isSavingAudio) return
+
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
+            onFallbackSafRequired()
+            return
+        }
 
         scope.launch {
-            _uiState.update { it.copy(isSavingAudio = true) }
-            repository.saveAudioPlaylistToUri(context, urls, destinationUri)
+            _uiState.update { it.copy(isSavingAudio = true, lastSaveError = null) }
+            val fileName = suggestedAudioFileName()
+            repository.saveAudioPlaylistToMediaStore(context, sources, fileName)
+                .onSuccess { saved ->
+                    val kb = (saved.fileSizeBytes / 1024L).coerceAtLeast(1L)
+                    val msg = "Đã lưu vào ${saved.displayLocation} ($kb KB)!"
+                    _uiState.update {
+                        it.copy(
+                            isSavingAudio = false,
+                            lastSavedSummary = msg,
+                            lastSaveError = null,
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Không thể lưu tệp âm thanh vào bộ nhớ máy."
+                    _uiState.update {
+                        it.copy(
+                            isSavingAudio = false,
+                            lastSaveError = msg,
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+        }
+    }
+
+    fun saveAudioToUri(context: Context, destinationUri: Uri) {
+        val sources = _uiState.value.activeAudioSources
+        if (sources.isEmpty() || _uiState.value.isSavingAudio) return
+
+        scope.launch {
+            _uiState.update { it.copy(isSavingAudio = true, lastSaveError = null) }
+            repository.saveAudioPlaylistToUri(context, sources, destinationUri)
                 .onSuccess { bytes ->
                     val kb = (bytes / 1024L).coerceAtLeast(1L)
-                    val msg = if (urls.size > 1) {
-                        "Đã ghép và lưu ${urls.size} đoạn audio phụ đề ($kb KB)!"
+                    val msg = if (sources.size > 1) {
+                        "Đã ghép & lưu ${sources.size} đoạn audio ($kb KB)!"
                     } else {
                         "Đã lưu tệp âm thanh lồng tiếng ($kb KB)!"
                     }
                     _uiState.update {
                         it.copy(
                             isSavingAudio = false,
+                            lastSavedSummary = msg,
+                            lastSaveError = null,
                             snackbarMessage = msg
                         )
                     }
                 }
                 .onFailure { err ->
+                    val msg = err.message ?: "Không thể lưu tệp âm thanh."
                     _uiState.update {
                         it.copy(
                             isSavingAudio = false,
-                            snackbarMessage = err.message ?: "Không thể lưu tệp âm thanh."
+                            lastSaveError = msg,
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+        }
+    }
+
+    fun prepareShareAudio(context: Context, onReady: (Uri) -> Unit) {
+        val sources = _uiState.value.activeAudioSources
+        if (sources.isEmpty() || _uiState.value.isSavingAudio) return
+
+        scope.launch {
+            _uiState.update { it.copy(isSavingAudio = true, lastSaveError = null) }
+            repository.createShareableAudioUri(context, sources, suggestedAudioFileName())
+                .onSuccess { uri ->
+                    _uiState.update { it.copy(isSavingAudio = false) }
+                    onReady(uri)
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Không thể tạo tệp MP3 để chia sẻ."
+                    _uiState.update {
+                        it.copy(
+                            isSavingAudio = false,
+                            lastSaveError = msg,
+                            snackbarMessage = msg
                         )
                     }
                 }
@@ -796,7 +925,8 @@ class DubbingViewModel(application: Application) : AndroidViewModel(application)
     private val coordinator = DubbingCoordinator(
         scope = viewModelScope,
         repository = BackendTtsRepository(),
-        audioPlayer = Media3TtsAudioPlayer(appContext)
+        audioPlayer = Media3TtsAudioPlayer(appContext),
+        cacheDirProvider = { appContext.cacheDir }
     )
 
     val uiState: StateFlow<DubbingUiState> = coordinator.uiState
@@ -839,7 +969,12 @@ class DubbingViewModel(application: Application) : AndroidViewModel(application)
 
     fun replayAudio() = coordinator.replayAudio()
 
+    fun saveAudioToMediaStore(onFallbackSafRequired: () -> Unit = {}) =
+        coordinator.saveAudioToMediaStore(appContext, onFallbackSafRequired)
+
     fun saveAudioToUri(destinationUri: Uri) = coordinator.saveAudioToUri(appContext, destinationUri)
+
+    fun prepareShareAudio(onReady: (Uri) -> Unit) = coordinator.prepareShareAudio(appContext, onReady)
 
     fun suggestedAudioFileName(): String = coordinator.suggestedAudioFileName()
 

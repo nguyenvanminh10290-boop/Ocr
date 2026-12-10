@@ -71,7 +71,10 @@ sealed interface CueDubbingState {
     data object Idle : CueDubbingState
     data object Queued : CueDubbingState
     data object Processing : CueDubbingState
-    data class Succeeded(val audioUrl: String) : CueDubbingState
+    data class Succeeded(
+        val audioUrl: String,
+        val localAudioPath: String? = null
+    ) : CueDubbingState
     data class Failed(val message: String) : CueDubbingState
 }
 
@@ -101,7 +104,8 @@ sealed interface DubbingJobState {
 
     data class Succeeded(
         val jobId: String,
-        val audioUrl: String
+        val audioUrl: String,
+        val localAudioPath: String? = null
     ) : DubbingJobState
 
     data class BatchRunning(

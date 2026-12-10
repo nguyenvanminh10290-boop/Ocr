@@ -1,6 +1,7 @@
 package com.example.editor
 
 import com.example.model.SubtitleCue
+import com.example.model.SubtitleRoi
 import com.example.tts.CueDubbingState
 
 enum class SubtitleAlign(val label: String) {
@@ -28,6 +29,27 @@ data class SubtitlePosition(
         val TopCaption = SubtitlePosition(xFraction = 0.50f, yFraction = 0.16f, scaleFactor = 1.0f)
     }
 }
+
+data class BlurOverlayConfig(
+    val enabled: Boolean = false,
+    val region: SubtitleRoi = SubtitleRoi.BottomStandard,
+    val intensity: Float = 0.72f
+) {
+    fun normalized(): BlurOverlayConfig = copy(
+        region = region.normalized(),
+        intensity = intensity.coerceIn(0.15f, 1.0f)
+    )
+}
+
+data class CustomTextItem(
+    val id: String,
+    val text: String,
+    val startMs: Long,
+    val endMs: Long,
+    val position: SubtitlePosition = SubtitlePosition.TopCaption,
+    val templateId: String = CapCutTemplates.PRESETS.first().id,
+    val customColorArgb: Int? = null
+)
 
 data class SubtitleStyleTemplate(
     val id: String,
@@ -150,6 +172,10 @@ object CapCutTemplates {
     )
 
     val DEFAULT: SubtitleStyleTemplate = PRESETS.first()
+
+    fun findById(id: String?): SubtitleStyleTemplate {
+        return PRESETS.firstOrNull { it.id == id } ?: DEFAULT
+    }
 }
 
 data class EditorFontItem(
@@ -201,10 +227,12 @@ data class EditorCueItem(
 }
 
 enum class EditorToolTab(val label: String) {
-    SUBTITLE_POSITION("Vị trí & Chữ"),
+    SUBTITLE_POSITION("Phụ đề & Thời gian"),
+    BLUR_AND_TEXT("Mờ gốc & Chữ+"),
+    VIDEO_TRANSFORM("Video & Lật gương"),
     FONT_LIBRARY("Font & .TTF"),
     STYLE_TEMPLATES("Mẫu chữ"),
-    VOICE_SPEED("Giọng & Tốc độ"),
+    VOICE_SPEED("Giọng & Lồng lại"),
     AUDIO_EXPORT("Âm thanh & Xuất")
 }
 
@@ -217,6 +245,11 @@ sealed interface VideoExportState {
     data object Idle : VideoExportState
     data class Preparing(val message: String) : VideoExportState
     data class Exporting(val progressPercent: Int) : VideoExportState
-    data class Completed(val fileName: String, val fileSizeBytes: Long) : VideoExportState
+    data class Completed(
+        val fileName: String,
+        val fileSizeBytes: Long,
+        val savedLocation: String? = null,
+        val shareUriString: String? = null
+    ) : VideoExportState
     data class Error(val message: String) : VideoExportState
 }

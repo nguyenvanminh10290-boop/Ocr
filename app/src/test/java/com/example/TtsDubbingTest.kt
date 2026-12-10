@@ -507,5 +507,59 @@ class TtsDubbingTest {
             coordinator.release()
         }
     }
+
+    @Test
+    fun coordinatorCachesSynthesizedMp3LocallyAndPrefersCachedPathForExport() = runTest {
+        val tempRoot = java.nio.file.Files.createTempDirectory("hansub_tts_cache_test").toFile()
+        val fakeRepo = object : TtsRepository {
+            override suspend fun fetchVoices(language: String) = Result.success(
+                listOf(VoiceOption("v1", "Giọng Test", "vi-VN"))
+            )
+
+            override suspend fun createTtsJob(text: String, voiceId: String, language: String, speed: Float) =
+                Result.success(TtsCreateResponseDto("cache-job-1", "queued"))
+
+            override suspend fun getTtsJobStatus(jobId: String) = Result.success(
+                TtsJobStatusResponseDto(
+                    job_id = jobId,
+                    status = "succeeded",
+                    audio_url = "https://tts.hansub.app/api/v1/tts/$jobId/audio"
+                )
+            )
+
+            override suspend fun saveAudioToUri(context: Context, audioUrl: String, destinationUri: Uri) =
+                Result.success(128L)
+
+            override suspend fun downloadAudioToFile(audioUrl: String, destinationFile: java.io.File): Result<java.io.File> {
+                destinationFile.parentFile?.mkdirs()
+                destinationFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x10, 0x00))
+                return Result.success(destinationFile)
+            }
+        }
+        val player = FakeTtsAudioPlayer()
+        val coordinator = DubbingCoordinator(
+            scope = this,
+            repository = fakeRepo,
+            audioPlayer = player,
+            pollingConfig = TtsPollingConfig(initialDelayMs = 1L, maxDelayMs = 2L),
+            cacheDirProvider = { tempRoot },
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            coordinator.loadVoices()
+            advanceUntilIdle()
+            coordinator.updateText("Lưu file âm thanh cục bộ")
+            coordinator.generateDubbing()
+            advanceUntilIdle()
+
+            val succeeded = coordinator.uiState.value.jobState as DubbingJobState.Succeeded
+            assertTrue(!succeeded.localAudioPath.isNullOrBlank())
+            assertTrue(java.io.File(succeeded.localAudioPath!!).exists())
+            assertEquals(listOf(succeeded.localAudioPath), coordinator.uiState.value.activeAudioSources)
+        } finally {
+            coordinator.release()
+            tempRoot.deleteRecursively()
+        }
+    }
 }
 

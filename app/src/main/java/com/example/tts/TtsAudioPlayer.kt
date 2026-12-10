@@ -159,7 +159,14 @@ class Media3TtsAudioPlayer(
             playbackError = null
         )
         exoPlayer.playbackParameters = PlaybackParameters(safeSpeed)
-        exoPlayer.setMediaItems(audioUrls.map { MediaItem.fromUri(it) }, 0, 0L)
+        val mediaItems = audioUrls.map { src ->
+            if (src.startsWith("/")) {
+                MediaItem.fromUri(android.net.Uri.fromFile(java.io.File(src)))
+            } else {
+                MediaItem.fromUri(src)
+            }
+        }
+        exoPlayer.setMediaItems(mediaItems, 0, 0L)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }

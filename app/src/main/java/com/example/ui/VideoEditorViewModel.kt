@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,7 +14,9 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.HanSubDatabase
 import com.example.data.SubtitleProjectRepository
+import com.example.editor.BlurOverlayConfig
 import com.example.editor.CapCutTemplates
+import com.example.editor.CustomTextItem
 import com.example.editor.EditorCueItem
 import com.example.editor.EditorFontItem
 import com.example.editor.EditorToolTab
@@ -25,6 +28,7 @@ import com.example.editor.VideoExportState
 import com.example.editor.VideoExporter
 import com.example.editor.VoiceApplyScope
 import com.example.model.SubtitleCue
+import com.example.model.SubtitleRoi
 import com.example.tts.BackendTtsRepository
 import com.example.tts.BackendUrlValidator
 import com.example.tts.CueDubbingState
@@ -49,6 +53,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
+import java.util.UUID
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -68,6 +73,12 @@ data class VideoEditorUiState(
     val customTextColorArgb: Int? = null,
     val fonts: List<EditorFontItem> = FontLibraryManager.builtInFonts,
     val selectedFontId: String = FontLibraryManager.builtInFonts.first().id,
+    val blurConfig: BlurOverlayConfig = BlurOverlayConfig(),
+    val hasCustomBlurRegion: Boolean = false,
+    val customTexts: List<CustomTextItem> = emptyList(),
+    val selectedCustomTextId: String? = null,
+    val videoSpeed: Float = 1.0f,
+    val isMirrored: Boolean = false,
     val voicesState: VoicesLoadState = VoicesLoadState.Loading,
     val globalVoiceId: String? = null,
     val voiceApplyScope: VoiceApplyScope = VoiceApplyScope.SELECTED_CUE,
@@ -104,6 +115,18 @@ data class VideoEditorUiState(
     val synthesizedCueCount: Int
         get() = cues.count { it.dubbingState is CueDubbingState.Succeeded }
 
+    val failedCueCount: Int
+        get() = cues.count { it.dubbingState is CueDubbingState.Failed }
+
+    val pendingOrFailedCueCount: Int
+        get() = cues.count { it.dubbingState is CueDubbingState.Failed || it.dubbingState is CueDubbingState.Idle }
+
+    val selectedCustomText: CustomTextItem?
+        get() = customTexts.firstOrNull { it.id == selectedCustomTextId } ?: customTexts.firstOrNull()
+
+    val activeCustomTextsAtPlayhead: List<CustomTextItem>
+        get() = customTexts.filter { currentPositionMs in it.startMs..it.endMs && it.text.isNotBlank() }
+
     val isExporting: Boolean
         get() = exportState is VideoExportState.Preparing || exportState is VideoExportState.Exporting
 }
@@ -114,7 +137,8 @@ class VideoEditorCoordinator(
     private val pollingConfig: TtsPollingConfig = TtsPollingConfig(),
     private val cacheDirProvider: () -> File? = { null },
     private val onPlayCueClip: (audioSource: String, speed: Float) -> Unit = { _, _ -> },
-    private val onUpdateDubbingPlaybackSpeed: (speed: Float) -> Unit = {}
+    private val onUpdateDubbingPlaybackSpeed: (speed: Float) -> Unit = {},
+    private val onUpdateVideoPlaybackSpeed: (speed: Float) -> Unit = {}
 ) {
     private val _uiState = MutableStateFlow(VideoEditorUiState())
     val uiState: StateFlow<VideoEditorUiState> = _uiState.asStateFlow()
@@ -165,7 +189,8 @@ class VideoEditorCoordinator(
         videoTitle: String,
         durationMs: Long,
         aspectRatio: Float,
-        studioCues: List<SubtitleCue>
+        studioCues: List<SubtitleCue>,
+        studioRoi: SubtitleRoi? = null
     ) {
         val currentState = _uiState.value
         val existingById = currentState.cues.associateBy { it.id }
@@ -200,13 +225,19 @@ class VideoEditorCoordinator(
 
         _uiState.update { state ->
             val safeIdx = if (mappedCues.isEmpty()) 0 else state.selectedCueIndex.coerceIn(0, mappedCues.lastIndex)
+            val nextBlurConfig = if (studioRoi != null && !state.hasCustomBlurRegion) {
+                state.blurConfig.copy(region = studioRoi.normalized())
+            } else {
+                state.blurConfig
+            }
             state.copy(
                 videoUri = videoUri ?: state.videoUri,
                 videoTitle = videoTitle.ifBlank { state.videoTitle },
                 durationMs = if (durationMs > 0L) durationMs else state.durationMs,
                 videoAspectRatio = if (aspectRatio > 0f) aspectRatio else state.videoAspectRatio,
                 cues = mappedCues,
-                selectedCueIndex = safeIdx
+                selectedCueIndex = safeIdx,
+                blurConfig = nextBlurConfig
             )
         }
     }
@@ -250,15 +281,76 @@ class VideoEditorCoordinator(
             if (cueIndex !in state.cues.indices) return@update state
             val mutable = state.cues.toMutableList()
             val prev = mutable[cueIndex]
-            val cleaned = newText
             mutable[cueIndex] = prev.copy(
-                subtitleText = cleaned,
-                dubbingState = if (cleaned.trim() != prev.subtitleText.trim()) CueDubbingState.Idle else prev.dubbingState,
-                audioUrl = if (cleaned.trim() != prev.subtitleText.trim()) null else prev.audioUrl,
-                localAudioPath = if (cleaned.trim() != prev.subtitleText.trim()) null else prev.localAudioPath
+                subtitleText = newText,
+                dubbingState = if (newText.trim() != prev.subtitleText.trim()) CueDubbingState.Idle else prev.dubbingState,
+                audioUrl = if (newText.trim() != prev.subtitleText.trim()) null else prev.audioUrl,
+                localAudioPath = if (newText.trim() != prev.subtitleText.trim()) null else prev.localAudioPath
             )
             state.copy(cues = mutable)
         }
+    }
+
+    fun updateCueTiming(cueIndex: Int, newStartMs: Long, newEndMs: Long) {
+        _uiState.update { state ->
+            val target = state.cues.getOrNull(cueIndex) ?: return@update state
+            val minDurationMs = 250L
+            val timelineMaxMs = if (state.durationMs > 0L) {
+                state.durationMs.coerceAtLeast(minDurationMs)
+            } else {
+                maxOf(newEndMs, state.cues.maxOfOrNull { it.endMs } ?: 60_000L, 60_000L)
+            }
+
+            val prevEnd = if (cueIndex > 0 && state.cues[cueIndex - 1].endMs <= target.startMs) {
+                state.cues[cueIndex - 1].endMs
+            } else {
+                0L
+            }
+            val nextStart = if (cueIndex < state.cues.lastIndex && state.cues[cueIndex + 1].startMs >= target.endMs) {
+                state.cues[cueIndex + 1].startMs.coerceAtMost(timelineMaxMs)
+            } else {
+                timelineMaxMs
+            }
+
+            val boundMin = prevEnd.coerceIn(0L, timelineMaxMs)
+            val boundMax = nextStart.coerceAtLeast(boundMin + minDurationMs)
+
+            var clampedStart = newStartMs.coerceIn(boundMin, (boundMax - minDurationMs).coerceAtLeast(boundMin))
+            var clampedEnd = newEndMs.coerceIn((clampedStart + minDurationMs).coerceAtMost(boundMax), boundMax)
+            if (clampedEnd - clampedStart < minDurationMs) {
+                clampedStart = (clampedEnd - minDurationMs).coerceAtLeast(boundMin)
+                clampedEnd = (clampedStart + minDurationMs).coerceAtMost(boundMax)
+            }
+
+            val mutable = state.cues.toMutableList()
+            mutable[cueIndex] = target.copy(startMs = clampedStart, endMs = clampedEnd)
+            state.copy(cues = mutable)
+        }
+    }
+
+    fun shiftCueTiming(cueIndex: Int, deltaMs: Long) {
+        val state = _uiState.value
+        val target = state.cues.getOrNull(cueIndex) ?: return
+        val cueDuration = (target.endMs - target.startMs).coerceAtLeast(250L)
+        val timelineMaxMs = if (state.durationMs > 0L) {
+            state.durationMs.coerceAtLeast(cueDuration)
+        } else {
+            maxOf(target.endMs + deltaMs, state.cues.maxOfOrNull { it.endMs } ?: 60_000L, 60_000L)
+        }
+        val boundMin = if (cueIndex > 0 && state.cues[cueIndex - 1].endMs <= target.startMs) {
+            state.cues[cueIndex - 1].endMs
+        } else {
+            0L
+        }
+        val boundMax = if (cueIndex < state.cues.lastIndex && state.cues[cueIndex + 1].startMs >= target.endMs) {
+            state.cues[cueIndex + 1].startMs.coerceAtMost(timelineMaxMs)
+        } else {
+            timelineMaxMs
+        }
+        val maxStart = (boundMax - cueDuration).coerceAtLeast(boundMin)
+        val nextStart = (target.startMs + deltaMs).coerceIn(boundMin, maxStart)
+        val nextEnd = (nextStart + cueDuration).coerceAtMost(boundMax)
+        updateCueTiming(cueIndex, nextStart, nextEnd)
     }
 
     fun updateSubtitlePosition(position: SubtitlePosition) {
@@ -275,6 +367,140 @@ class VideoEditorCoordinator(
         _uiState.update {
             it.copy(subtitlePosition = it.subtitlePosition.copy(align = align))
         }
+    }
+
+    fun setBlurEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(blurConfig = it.blurConfig.copy(enabled = enabled).normalized())
+        }
+    }
+
+    fun updateBlurRegion(region: SubtitleRoi) {
+        _uiState.update {
+            it.copy(
+                blurConfig = it.blurConfig.copy(region = region).normalized(),
+                hasCustomBlurRegion = true
+            )
+        }
+    }
+
+    fun setBlurIntensity(intensity: Float) {
+        _uiState.update {
+            it.copy(blurConfig = it.blurConfig.copy(intensity = intensity).normalized())
+        }
+    }
+
+    fun resetBlurRegionToStudio(studioRoi: SubtitleRoi?) {
+        val targetRoi = (studioRoi ?: SubtitleRoi.BottomStandard).normalized()
+        _uiState.update {
+            it.copy(
+                blurConfig = it.blurConfig.copy(region = targetRoi).normalized(),
+                hasCustomBlurRegion = false,
+                snackbarMessage = "Đã đặt khung làm mờ khớp với vùng OCR gốc."
+            )
+        }
+    }
+
+    fun addCustomText(
+        text: String,
+        startMs: Long,
+        endMs: Long,
+        position: SubtitlePosition = SubtitlePosition.TopCaption,
+        templateId: String = _uiState.value.selectedTemplate.id,
+        customColorArgb: Int? = null
+    ) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) {
+            _uiState.update { it.copy(snackbarMessage = "Hãy nhập nội dung chữ trước khi thêm.") }
+            return
+        }
+        val state = _uiState.value
+        val maxDur = state.durationMs.takeIf { it > 0L } ?: maxOf(endMs, 60_000L)
+        val safeStart = startMs.coerceIn(0L, (maxDur - 300L).coerceAtLeast(0L))
+        val safeEnd = endMs.coerceIn(safeStart + 300L, maxDur.coerceAtLeast(safeStart + 300L))
+        val item = CustomTextItem(
+            id = "txt_${UUID.randomUUID().toString().take(8)}",
+            text = cleaned,
+            startMs = safeStart,
+            endMs = safeEnd,
+            position = position.normalized(),
+            templateId = templateId,
+            customColorArgb = customColorArgb
+        )
+        _uiState.update {
+            it.copy(
+                customTexts = it.customTexts + item,
+                selectedCustomTextId = item.id,
+                snackbarMessage = "Đã thêm chữ tùy ý lên video!"
+            )
+        }
+    }
+
+    fun updateCustomText(
+        id: String,
+        text: String? = null,
+        startMs: Long? = null,
+        endMs: Long? = null,
+        position: SubtitlePosition? = null,
+        templateId: String? = null,
+        customColorArgb: Int? = null,
+        clearCustomColor: Boolean = false
+    ) {
+        _uiState.update { state ->
+            val maxDur = state.durationMs.takeIf { it > 0L } ?: 3_600_000L
+            val updated = state.customTexts.map { item ->
+                if (item.id != id) {
+                    item
+                } else {
+                    val nextStart = (startMs ?: item.startMs).coerceIn(0L, (maxDur - 300L).coerceAtLeast(0L))
+                    val nextEnd = (endMs ?: item.endMs).coerceIn(nextStart + 300L, maxDur.coerceAtLeast(nextStart + 300L))
+                    item.copy(
+                        text = text ?: item.text,
+                        startMs = nextStart,
+                        endMs = nextEnd,
+                        position = (position ?: item.position).normalized(),
+                        templateId = templateId ?: item.templateId,
+                        customColorArgb = if (clearCustomColor) null else (customColorArgb ?: item.customColorArgb)
+                    )
+                }
+            }
+            state.copy(customTexts = updated)
+        }
+    }
+
+    fun updateSelectedCustomTextPosition(position: SubtitlePosition) {
+        val targetId = _uiState.value.selectedCustomText?.id ?: return
+        updateCustomText(id = targetId, position = position)
+    }
+
+    fun selectCustomText(id: String?) {
+        _uiState.update { it.copy(selectedCustomTextId = id) }
+    }
+
+    fun deleteCustomText(id: String) {
+        _uiState.update { state ->
+            val remaining = state.customTexts.filterNot { it.id == id }
+            val nextSel = if (state.selectedCustomTextId == id) remaining.firstOrNull()?.id else state.selectedCustomTextId
+            state.copy(
+                customTexts = remaining,
+                selectedCustomTextId = nextSel,
+                snackbarMessage = "Đã xóa lớp chữ tùy ý."
+            )
+        }
+    }
+
+    fun setVideoSpeed(speed: Float) {
+        val snapped = ((speed.coerceIn(0.5f, 2.0f) * 20f).roundToInt() / 20f)
+        _uiState.update { it.copy(videoSpeed = snapped) }
+        onUpdateVideoPlaybackSpeed(snapped)
+    }
+
+    fun setMirrored(mirrored: Boolean) {
+        _uiState.update { it.copy(isMirrored = mirrored) }
+    }
+
+    fun toggleMirror() {
+        _uiState.update { it.copy(isMirrored = !it.isMirrored) }
     }
 
     fun selectFont(fontId: String) {
@@ -445,11 +671,14 @@ class VideoEditorCoordinator(
     }
 
     fun synthesizeSelectedCue() {
+        retrySingleCue(_uiState.value.selectedCueIndex, autoPlayOnSuccess = true)
+    }
+
+    fun retrySingleCue(cueIndex: Int, autoPlayOnSuccess: Boolean = true) {
         val state = _uiState.value
         if (state.isSynthesizingBatch) return
-        val idx = state.selectedCueIndex
-        val cue = state.cues.getOrNull(idx) ?: return
-        val voiceId = cue.voiceId ?: state.globalVoiceId
+        val cue = state.cues.getOrNull(cueIndex) ?: return
+        val voiceId = cue.voiceId ?: state.globalVoiceId ?: state.availableVoices.firstOrNull()?.id
         if (voiceId.isNullOrBlank()) {
             _uiState.update {
                 it.copy(snackbarMessage = "Vui lòng chọn giọng đọc trước khi tạo audio.")
@@ -466,18 +695,38 @@ class VideoEditorCoordinator(
         batchJob?.cancel()
         batchJob = scope.launch {
             _uiState.update {
-                it.copy(isSynthesizingBatch = true, batchCompleted = 0, batchTotal = 1)
+                it.copy(
+                    selectedCueIndex = cueIndex,
+                    isSynthesizingBatch = true,
+                    batchCompleted = 0,
+                    batchTotal = 1
+                )
             }
-            synthesizeCueInternal(idx, voiceId, cue.speechSpeed)
+            synthesizeCueInternal(cueIndex, voiceId, cue.speechSpeed)
+            val refreshed = _uiState.value.cues.getOrNull(cueIndex)
+            val succeeded = refreshed?.dubbingState is CueDubbingState.Succeeded
             _uiState.update {
-                it.copy(isSynthesizingBatch = false, batchCompleted = 1, batchTotal = 1)
+                it.copy(
+                    isSynthesizingBatch = false,
+                    batchCompleted = 1,
+                    batchTotal = 1,
+                    snackbarMessage = if (succeeded) {
+                        "Đã lồng tiếng lại xong câu #${cue.index}!"
+                    } else {
+                        val err = (refreshed?.dubbingState as? CueDubbingState.Failed)?.message
+                        err ?: "Lồng tiếng lại câu #${cue.index} thất bại."
+                    }
+                )
             }
-            val refreshed = _uiState.value.cues.getOrNull(idx)
             val src = refreshed?.localAudioPath ?: refreshed?.audioUrl
-            if (refreshed != null && src != null) {
+            if (autoPlayOnSuccess && succeeded && src != null) {
                 onPlayCueClip(src, refreshed.speechSpeed)
             }
         }
+    }
+
+    fun retryFailedCues() {
+        synthesizeAllCues(onlyPendingOrFailed = true)
     }
 
     fun synthesizeAllCues(onlyPendingOrFailed: Boolean = false) {
@@ -662,7 +911,7 @@ class VideoEditorCoordinator(
                         }
                         updateCueDubbing(
                             cueIndex,
-                            CueDubbingState.Succeeded(url),
+                            CueDubbingState.Succeeded(url, cachedFile?.absolutePath),
                             audioUrl = url,
                             localPath = cachedFile?.absolutePath
                         )
@@ -801,6 +1050,9 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
         onPlayCueClip = { source, speed -> playDubbingClipInternal(source, speed) },
         onUpdateDubbingPlaybackSpeed = { speed ->
             dubbingPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.75f, 1.6f))
+        },
+        onUpdateVideoPlaybackSpeed = { speed ->
+            videoPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 2.0f))
         }
     )
 
@@ -878,10 +1130,11 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
         videoTitle: String,
         durationMs: Long,
         aspectRatio: Float,
-        studioCues: List<SubtitleCue>
+        studioCues: List<SubtitleCue>,
+        studioRoi: SubtitleRoi? = null
     ) {
         val prevUri = coordinator.uiState.value.videoUri
-        coordinator.syncFromStudio(videoUri, videoTitle, durationMs, aspectRatio, studioCues)
+        coordinator.syncFromStudio(videoUri, videoTitle, durationMs, aspectRatio, studioCues, studioRoi)
         if (videoUri != null && videoUri != prevUri) {
             prepareVideoPlayer(videoUri)
         }
@@ -908,6 +1161,7 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
         lastSyncedCueId = null
         dubbingPlayer.stop()
         videoPlayer.volume = coordinator.uiState.value.originalAudioVolume
+        videoPlayer.playbackParameters = PlaybackParameters(coordinator.uiState.value.videoSpeed.coerceIn(0.5f, 2.0f))
         videoPlayer.setMediaItem(MediaItem.fromUri(uri))
         videoPlayer.prepare()
         videoPlayer.playWhenReady = false
@@ -967,6 +1221,7 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
                 videoPlayer.seekTo(0L)
             }
             lastSyncedCueId = null
+            videoPlayer.playbackParameters = PlaybackParameters(coordinator.uiState.value.videoSpeed.coerceIn(0.5f, 2.0f))
             videoPlayer.play()
         }
     }
@@ -1008,9 +1263,41 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
 
     fun selectToolTab(tab: EditorToolTab) = coordinator.selectToolTab(tab)
     fun updateCueText(cueIndex: Int, text: String) = coordinator.updateCueText(cueIndex, text)
+    fun updateCueTiming(cueIndex: Int, newStartMs: Long, newEndMs: Long) =
+        coordinator.updateCueTiming(cueIndex, newStartMs, newEndMs)
+    fun shiftCueTiming(cueIndex: Int, deltaMs: Long) = coordinator.shiftCueTiming(cueIndex, deltaMs)
     fun updateSubtitlePosition(position: SubtitlePosition) = coordinator.updateSubtitlePosition(position)
     fun updateSubtitleScale(scale: Float) = coordinator.updateSubtitleScale(scale)
     fun updateSubtitleAlign(align: SubtitleAlign) = coordinator.updateSubtitleAlign(align)
+    fun setBlurEnabled(enabled: Boolean) = coordinator.setBlurEnabled(enabled)
+    fun updateBlurRegion(region: SubtitleRoi) = coordinator.updateBlurRegion(region)
+    fun setBlurIntensity(intensity: Float) = coordinator.setBlurIntensity(intensity)
+    fun resetBlurRegionToStudio(studioRoi: SubtitleRoi?) = coordinator.resetBlurRegionToStudio(studioRoi)
+    fun addCustomText(
+        text: String,
+        startMs: Long,
+        endMs: Long,
+        position: SubtitlePosition = SubtitlePosition.TopCaption,
+        templateId: String = coordinator.uiState.value.selectedTemplate.id,
+        customColorArgb: Int? = null
+    ) = coordinator.addCustomText(text, startMs, endMs, position, templateId, customColorArgb)
+    fun updateCustomText(
+        id: String,
+        text: String? = null,
+        startMs: Long? = null,
+        endMs: Long? = null,
+        position: SubtitlePosition? = null,
+        templateId: String? = null,
+        customColorArgb: Int? = null,
+        clearCustomColor: Boolean = false
+    ) = coordinator.updateCustomText(id, text, startMs, endMs, position, templateId, customColorArgb, clearCustomColor)
+    fun updateSelectedCustomTextPosition(position: SubtitlePosition) =
+        coordinator.updateSelectedCustomTextPosition(position)
+    fun selectCustomText(id: String?) = coordinator.selectCustomText(id)
+    fun deleteCustomText(id: String) = coordinator.deleteCustomText(id)
+    fun setVideoSpeed(speed: Float) = coordinator.setVideoSpeed(speed)
+    fun toggleMirror() = coordinator.toggleMirror()
+    fun setMirrored(mirrored: Boolean) = coordinator.setMirrored(mirrored)
     fun selectFont(fontId: String) = coordinator.selectFont(fontId)
     fun selectTemplate(template: SubtitleStyleTemplate) = coordinator.selectTemplate(template)
     fun setCustomTextColor(colorArgb: Int?) = coordinator.setCustomTextColor(colorArgb)
@@ -1022,6 +1309,8 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
     fun assignSpeed(speed: Float) = coordinator.assignSpeed(speed)
     fun applySelectedCueSpeedToAll() = coordinator.applySelectedCueSpeedToAll()
     fun synthesizeSelectedCue() = coordinator.synthesizeSelectedCue()
+    fun retrySingleCue(cueIndex: Int) = coordinator.retrySingleCue(cueIndex)
+    fun retryFailedCues() = coordinator.retryFailedCues()
     fun synthesizeAllCues() = coordinator.synthesizeAllCues(onlyPendingOrFailed = false)
     fun synthesizeRemainingCues() = coordinator.synthesizeAllCues(onlyPendingOrFailed = true)
     fun cancelSynthesis() = coordinator.cancelSynthesis()
@@ -1033,6 +1322,65 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
             .replace(Regex("[^a-zA-Z0-9_\\-\\p{L}]"), "_")
             .ifBlank { "hansub_capcut" }
         return "${base}_edit.mp4"
+    }
+
+    fun exportEditedVideoToMediaStore(onFallbackSafRequired: () -> Unit = {}) {
+        val state = coordinator.uiState.value
+        val videoUri = state.videoUri
+        if (videoUri == null) {
+            coordinator.showMessage("Chưa có video để xuất MP4.")
+            return
+        }
+        if (state.isExporting) return
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            onFallbackSafRequired()
+            return
+        }
+
+        videoPlayer.pause()
+        dubbingPlayer.pause()
+        exportJob?.cancel()
+
+        val exportName = suggestedExportVideoName()
+        exportJob = viewModelScope.launch {
+            coordinator.setExportState(VideoExportState.Preparing("Đang chuẩn bị render phụ đề, hiệu ứng & âm thanh..."))
+            VideoExporter.exportVideoToMediaStore(
+                context = appContext,
+                videoUri = videoUri,
+                fileName = exportName,
+                cues = state.cues,
+                customTexts = state.customTexts,
+                blurConfig = state.blurConfig,
+                template = state.selectedTemplate,
+                position = state.subtitlePosition,
+                fontItem = state.selectedFont,
+                textColorOverrideArgb = state.customTextColorArgb,
+                originalAudioVolume = state.originalAudioVolume,
+                dubbingAudioVolume = state.dubbingAudioVolume,
+                videoSpeed = state.videoSpeed,
+                isMirrored = state.isMirrored,
+                onProgress = { pct ->
+                    coordinator.setExportState(VideoExportState.Exporting(pct))
+                }
+            ).onSuccess { saved ->
+                val mbText = String.format(java.util.Locale.US, "%.1f MB", saved.fileSizeBytes / (1024f * 1024f))
+                coordinator.setExportState(
+                    VideoExportState.Completed(
+                        fileName = exportName,
+                        fileSizeBytes = saved.fileSizeBytes,
+                        savedLocation = saved.displayLocation,
+                        shareUriString = saved.shareUri?.toString()
+                    ),
+                    snackbar = "Đã lưu video vào ${saved.displayLocation} ($mbText)!"
+                )
+            }.onFailure { err ->
+                coordinator.setExportState(
+                    VideoExportState.Error(err.message ?: "Xuất video MP4 thất bại."),
+                    snackbar = err.message ?: "Xuất video MP4 thất bại."
+                )
+            }
+        }
     }
 
     fun exportEditedVideo(destinationUri: Uri) {
@@ -1050,25 +1398,35 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
 
         val exportName = resolveOutputDisplayName(destinationUri)
         exportJob = viewModelScope.launch {
-            coordinator.setExportState(VideoExportState.Preparing("Đang chuẩn bị render phụ đề & âm thanh..."))
+            coordinator.setExportState(VideoExportState.Preparing("Đang chuẩn bị render phụ đề, hiệu ứng & âm thanh..."))
             VideoExporter.exportVideoToUri(
                 context = appContext,
                 videoUri = videoUri,
                 destinationUri = destinationUri,
+                outputFileName = exportName,
                 cues = state.cues,
+                customTexts = state.customTexts,
+                blurConfig = state.blurConfig,
                 template = state.selectedTemplate,
                 position = state.subtitlePosition,
                 fontItem = state.selectedFont,
                 textColorOverrideArgb = state.customTextColorArgb,
                 originalAudioVolume = state.originalAudioVolume,
                 dubbingAudioVolume = state.dubbingAudioVolume,
+                videoSpeed = state.videoSpeed,
+                isMirrored = state.isMirrored,
                 onProgress = { pct ->
                     coordinator.setExportState(VideoExportState.Exporting(pct))
                 }
-            ).onSuccess { bytes ->
-                val mbText = String.format(java.util.Locale.US, "%.1f MB", bytes / (1024f * 1024f))
+            ).onSuccess { saved ->
+                val mbText = String.format(java.util.Locale.US, "%.1f MB", saved.fileSizeBytes / (1024f * 1024f))
                 coordinator.setExportState(
-                    VideoExportState.Completed(exportName, bytes),
+                    VideoExportState.Completed(
+                        fileName = exportName,
+                        fileSizeBytes = saved.fileSizeBytes,
+                        savedLocation = saved.displayLocation,
+                        shareUriString = saved.shareUri?.toString()
+                    ),
                     snackbar = "Đã xuất xong video MP4 ($mbText)!"
                 )
             }.onFailure { err ->
@@ -1078,6 +1436,16 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
         }
+    }
+
+    fun prepareShareExportedVideo(onReady: (Uri) -> Unit) {
+        val completed = coordinator.uiState.value.exportState as? VideoExportState.Completed
+        val uriStr = completed?.shareUriString
+        if (uriStr.isNullOrBlank()) {
+            coordinator.showMessage("Hãy xuất video MP4 trước khi chia sẻ.")
+            return
+        }
+        onReady(Uri.parse(uriStr))
     }
 
     fun cancelExport() {

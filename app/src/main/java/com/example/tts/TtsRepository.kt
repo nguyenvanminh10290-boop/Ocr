@@ -4,12 +4,15 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.BuildConfig
+import com.example.util.MediaSaveHelper
+import com.example.util.SavedMediaOutput
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import retrofit2.Response
+import java.io.File
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -37,11 +40,27 @@ interface TtsRepository {
         return saveAudioToUri(context, first, destinationUri)
     }
 
+    suspend fun saveAudioPlaylistToMediaStore(
+        context: Context,
+        audioSources: List<String>,
+        fileName: String
+    ): Result<SavedMediaOutput> {
+        return Result.failure(UnsupportedOperationException("Chưa hỗ trợ lưu trực tiếp vào thư viện nhạc."))
+    }
+
+    suspend fun createShareableAudioUri(
+        context: Context,
+        audioSources: List<String>,
+        fileName: String
+    ): Result<Uri> {
+        return Result.failure(UnsupportedOperationException("Chưa hỗ trợ chia sẻ tệp audio."))
+    }
+
     suspend fun readSrtFileFromUri(context: Context, sourceUri: Uri): Result<Pair<String, String>> {
         return Result.failure(UnsupportedOperationException("Không hỗ trợ đọc tệp SRT."))
     }
 
-    suspend fun downloadAudioToFile(audioUrl: String, destinationFile: java.io.File): Result<java.io.File> {
+    suspend fun downloadAudioToFile(audioUrl: String, destinationFile: File): Result<File> {
         return Result.failure(UnsupportedOperationException("Không hỗ trợ tải tệp audio cục bộ."))
     }
 }
@@ -138,40 +157,78 @@ class BackendTtsRepository(
         audioUrls: List<String>,
         destinationUri: Uri
     ): Result<Long> = withContext(ioDispatcher) {
-        if (audioUrls.isEmpty()) {
-            return@withContext Result.failure(IllegalArgumentException("Chưa có audio nào để lưu."))
-        }
-        for (url in audioUrls) {
-            if (!BackendUrlValidator.isValidAudioHttpsUrl(url)) {
-                return@withContext Result.failure(
-                    IllegalArgumentException("Liên kết audio không hợp lệ hoặc không sử dụng HTTPS.")
-                )
-            }
+        val combined = loadAndCombineAudioSources(audioUrls).getOrElse {
+            return@withContext Result.failure(it)
         }
         runNetworkCall {
-            val chunks = ArrayList<ByteArray>(audioUrls.size)
-            for (url in audioUrls) {
-                val request = Request.Builder().url(url).get().build()
-                okHttpClient.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw TtsHttpException(resp.code, "Không thể tải tệp âm thanh (HTTP ${resp.code}).")
+            MediaSaveHelper.writeBytesToSafUri(context, destinationUri, combined)
+            combined.size.toLong()
+        }
+    }
+
+    override suspend fun saveAudioPlaylistToMediaStore(
+        context: Context,
+        audioSources: List<String>,
+        fileName: String
+    ): Result<SavedMediaOutput> = withContext(ioDispatcher) {
+        val combined = loadAndCombineAudioSources(audioSources).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        MediaSaveHelper.saveAudioToMediaStore(context, fileName, combined)
+    }
+
+    override suspend fun createShareableAudioUri(
+        context: Context,
+        audioSources: List<String>,
+        fileName: String
+    ): Result<Uri> = withContext(ioDispatcher) {
+        val combined = loadAndCombineAudioSources(audioSources).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        val uri = MediaSaveHelper.writeTempShareFile(context, fileName, combined)
+            ?: return@withContext Result.failure(IOException("Không thể tạo tệp MP3 tạm để chia sẻ."))
+        Result.success(uri)
+    }
+
+    private fun loadAndCombineAudioSources(audioSources: List<String>): Result<ByteArray> {
+        if (audioSources.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Chưa có audio nào để lưu."))
+        }
+        return runNetworkCall {
+            val chunks = ArrayList<ByteArray>(audioSources.size)
+            for (src in audioSources) {
+                val localFile = if (src.startsWith("/")) File(src) else null
+                val bytes = if (localFile != null && localFile.exists() && localFile.length() > 0L) {
+                    localFile.readBytes()
+                } else {
+                    if (!BackendUrlValidator.isValidAudioHttpsUrl(src)) {
+                        throw IllegalArgumentException("Liên kết audio không hợp lệ hoặc tệp đệm đã bị xóa.")
                     }
-                    val bytes = resp.body?.bytes() ?: ByteArray(0)
-                    if (bytes.isEmpty()) {
-                        throw IOException("Một đoạn âm thanh tải về bị rỗng.")
+                    val request = Request.Builder().url(src).get().build()
+                    okHttpClient.newCall(request).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw TtsHttpException(
+                                resp.code,
+                                "Không thể tải tệp âm thanh từ máy chủ (HTTP ${resp.code}). Hãy thử tạo lại giọng."
+                            )
+                        }
+                        val fetched = resp.body?.bytes() ?: ByteArray(0)
+                        if (fetched.isEmpty()) {
+                            throw IOException("Một đoạn âm thanh tải về bị rỗng.")
+                        }
+                        fetched
                     }
-                    chunks.add(bytes)
                 }
+                if (bytes.isEmpty()) {
+                    throw IOException("Một đoạn âm thanh bị rỗng.")
+                }
+                chunks.add(bytes)
             }
             val combined = Mp3Concatenator.combineStreams(chunks)
             if (combined.isEmpty()) {
                 throw IOException("Dữ liệu tệp âm thanh sau khi ghép bị rỗng.")
             }
-            context.contentResolver.openOutputStream(destinationUri, "w")?.use { output ->
-                output.write(combined)
-                output.flush()
-            } ?: throw IOException("Không thể mở tệp đích để lưu audio.")
-            combined.size.toLong()
+            combined
         }
     }
 

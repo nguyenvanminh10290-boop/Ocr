@@ -12,9 +12,16 @@ import android.text.TextPaint
 import androidx.core.graphics.withTranslation
 import kotlin.math.roundToInt
 
+data class OverlayTextLayer(
+    val text: String,
+    val template: SubtitleStyleTemplate,
+    val position: SubtitlePosition,
+    val textColorOverrideArgb: Int? = null
+)
+
 /**
- * Renders styled CapCut-like subtitles onto a transparent ARGB_8888 bitmap matching video frame dimensions,
- * used by Media3 Transformer overlays when exporting final MP4 videos.
+ * Renders styled CapCut-like subtitles and free-form custom text overlays onto a transparent
+ * ARGB_8888 bitmap matching video frame dimensions for Media3 Transformer export.
  */
 object SubtitleOverlayRenderer {
 
@@ -27,21 +34,63 @@ object SubtitleOverlayRenderer {
         typeface: Typeface,
         textColorOverrideArgb: Int? = null
     ): Bitmap {
+        val layers = if (text.isBlank()) {
+            emptyList()
+        } else {
+            listOf(
+                OverlayTextLayer(
+                    text = text,
+                    template = template,
+                    position = position,
+                    textColorOverrideArgb = textColorOverrideArgb
+                )
+            )
+        }
+        return renderCompositeOverlay(width, height, layers, typeface)
+    }
+
+    fun renderCompositeOverlay(
+        width: Int,
+        height: Int,
+        layers: List<OverlayTextLayer>,
+        typeface: Typeface
+    ): Bitmap {
         val safeW = width.coerceAtLeast(64)
         val safeH = height.coerceAtLeast(64)
         val bitmap = Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
+        if (layers.isEmpty()) return bitmap
+
         val canvas = Canvas(bitmap)
+        for (layer in layers) {
+            drawTextLayer(
+                canvas = canvas,
+                safeW = safeW,
+                safeH = safeH,
+                layer = layer,
+                typeface = typeface
+            )
+        }
+        return bitmap
+    }
 
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return bitmap
+    private fun drawTextLayer(
+        canvas: Canvas,
+        safeW: Int,
+        safeH: Int,
+        layer: OverlayTextLayer,
+        typeface: Typeface
+    ) {
+        val trimmed = layer.text.trim()
+        if (trimmed.isEmpty()) return
 
+        val template = layer.template
         val displayText = if (template.isUppercase) trimmed.uppercase() else trimmed
-        val safePos = position.normalized()
+        val safePos = layer.position.normalized()
         val densityScale = (minOf(safeW, safeH) / 720f).coerceIn(0.6f, 3.0f)
         val fontSizePx = 34f * densityScale * safePos.scaleFactor
 
         val resolvedTypeface = resolveStyledTypeface(typeface, template.isBold, template.isItalic)
-        val textColor = textColorOverrideArgb ?: template.textColorArgb
+        val textColor = layer.textColorOverrideArgb ?: template.textColorArgb
 
         val fillPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             this.typeface = resolvedTypeface
@@ -119,7 +168,6 @@ object SubtitleOverlayRenderer {
             )
         }
 
-        // Align StaticLayout horizontally inside our centered bounding box
         val layoutOriginX = when (safePos.align) {
             SubtitleAlign.LEFT -> boxLeft + padX
             SubtitleAlign.CENTER -> centerX - (maxLayoutWidth / 2f)
@@ -140,8 +188,6 @@ object SubtitleOverlayRenderer {
             }
             fillLayout.draw(this)
         }
-
-        return bitmap
     }
 
     private fun resolveStyledTypeface(base: Typeface, isBold: Boolean, isItalic: Boolean): Typeface {

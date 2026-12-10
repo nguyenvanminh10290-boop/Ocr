@@ -244,7 +244,8 @@ fun HanSubApp(
                     videoTitle = uiState.videoTitle,
                     durationMs = uiState.durationMs,
                     aspectRatio = uiState.videoAspectRatio,
-                    studioCues = uiState.cues
+                    studioCues = uiState.cues,
+                    studioRoi = uiState.roi
                 )
             }
         }
@@ -545,7 +546,8 @@ fun HanSubApp(
                                     videoTitle = uiState.videoTitle,
                                     durationMs = uiState.durationMs,
                                     aspectRatio = uiState.videoAspectRatio,
-                                    studioCues = uiState.cues
+                                    studioCues = uiState.cues,
+                                    studioRoi = uiState.roi
                                 )
                             },
                             onPickVideo = {
@@ -567,11 +569,47 @@ fun HanSubApp(
                             onSeekTo = editorViewModel::seekTo,
                             onStepTimeline = editorViewModel::stepTimeline,
                             onSelectAndSeekCue = editorViewModel::selectAndSeekToCue,
+                            onUpdateCueTiming = editorViewModel::updateCueTiming,
+                            onShiftCueTiming = editorViewModel::shiftCueTiming,
                             onSelectToolTab = editorViewModel::selectToolTab,
                             onUpdateCueText = editorViewModel::updateCueText,
                             onUpdatePosition = editorViewModel::updateSubtitlePosition,
                             onUpdateScale = editorViewModel::updateSubtitleScale,
                             onUpdateAlign = editorViewModel::updateSubtitleAlign,
+                            onSetBlurEnabled = editorViewModel::setBlurEnabled,
+                            onUpdateBlurRegion = editorViewModel::updateBlurRegion,
+                            onSetBlurIntensity = editorViewModel::setBlurIntensity,
+                            onResetBlurRegion = {
+                                editorViewModel.resetBlurRegionToStudio(uiState.roi)
+                            },
+                            onAddCustomText = { text, startMs, endMs, pos, templateId, colorArgb ->
+                                editorViewModel.addCustomText(
+                                    text = text,
+                                    startMs = startMs,
+                                    endMs = endMs,
+                                    position = pos,
+                                    templateId = templateId,
+                                    customColorArgb = colorArgb
+                                )
+                            },
+                            onUpdateCustomText = { item ->
+                                editorViewModel.updateCustomText(
+                                    id = item.id,
+                                    text = item.text,
+                                    startMs = item.startMs,
+                                    endMs = item.endMs,
+                                    position = item.position,
+                                    templateId = item.templateId,
+                                    customColorArgb = item.customColorArgb
+                                )
+                            },
+                            onUpdateCustomTextPosition = { id, pos ->
+                                editorViewModel.updateCustomText(id = id, position = pos)
+                            },
+                            onSelectCustomText = editorViewModel::selectCustomText,
+                            onDeleteCustomText = editorViewModel::deleteCustomText,
+                            onVideoSpeedChange = editorViewModel::setVideoSpeed,
+                            onToggleMirror = editorViewModel::toggleMirror,
                             onSelectFont = editorViewModel::selectFont,
                             onDeleteCustomFont = editorViewModel::deleteCustomFont,
                             onSelectTemplate = editorViewModel::selectTemplate,
@@ -584,14 +622,31 @@ fun HanSubApp(
                             onConcurrencyChange = editorViewModel::setConcurrencyThreads,
                             onRefreshVoices = editorViewModel::refreshVoices,
                             onSynthesizeSelectedCue = editorViewModel::synthesizeSelectedCue,
+                            onRetryFailedCues = editorViewModel::retryFailedCues,
+                            onRetrySingleCue = editorViewModel::retrySingleCue,
                             onSynthesizeAllCues = editorViewModel::synthesizeAllCues,
                             onCancelSynthesis = editorViewModel::cancelSynthesis,
                             onPlayCueAudio = editorViewModel::playCueAudio,
                             onOriginalVolumeChange = editorViewModel::setOriginalAudioVolume,
                             onDubbingVolumeChange = editorViewModel::setDubbingAudioVolume,
                             onToggleVoiceSync = editorViewModel::setVoiceoverSyncEnabled,
-                            onExportVideoClick = {
+                            onExportToMediaStore = {
+                                editorViewModel.exportEditedVideoToMediaStore {
+                                    editorExportVideoLauncher.launch(editorViewModel.suggestedExportVideoName())
+                                }
+                            },
+                            onExportToSaf = {
                                 editorExportVideoLauncher.launch(editorViewModel.suggestedExportVideoName())
+                            },
+                            onShareExportedVideo = {
+                                editorViewModel.prepareShareExportedVideo { shareUri ->
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "video/mp4"
+                                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "Chia sẻ video MP4"))
+                                }
                             },
                             onCancelExport = editorViewModel::cancelExport,
                             modifier = Modifier.fillMaxSize()
@@ -628,7 +683,22 @@ fun HanSubApp(
                             onSeekAudio = dubbingViewModel::seekAudio,
                             onReplayAudio = dubbingViewModel::replayAudio,
                             onSaveAudioClick = {
+                                dubbingViewModel.saveAudioToMediaStore {
+                                    exportDubbingAudioLauncher.launch(dubbingViewModel.suggestedAudioFileName())
+                                }
+                            },
+                            onSaveAudioAsClick = {
                                 exportDubbingAudioLauncher.launch(dubbingViewModel.suggestedAudioFileName())
+                            },
+                            onShareAudioClick = {
+                                dubbingViewModel.prepareShareAudio { shareUri ->
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "audio/mpeg"
+                                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "Chia sẻ tệp âm thanh .MP3"))
+                                }
                             },
                             modifier = Modifier.fillMaxSize()
                         )
@@ -641,7 +711,8 @@ fun HanSubApp(
                                 videoTitle = uiState.videoTitle,
                                 durationMs = uiState.durationMs,
                                 aspectRatio = uiState.videoAspectRatio,
-                                studioCues = uiState.cues
+                                studioCues = uiState.cues,
+                                studioRoi = uiState.roi
                             )
                             viewModel.selectTab(AppTab.EDITOR)
                         }

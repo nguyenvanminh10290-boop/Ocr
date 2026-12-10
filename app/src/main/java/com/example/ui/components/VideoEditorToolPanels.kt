@@ -31,12 +31,14 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FormatAlignCenter
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
@@ -220,7 +222,7 @@ fun SubtitlePositionPanel(
             }
         }
 
-        // Selected cue text editor
+        // Selected cue text & timing editor
         if (selectedCue != null) {
             CueNavigationHeader(
                 cues = uiState.cues,
@@ -520,6 +522,8 @@ fun VoiceAndSpeedPanel(
     onConcurrencyChange: (Int) -> Unit,
     onRefreshVoices: () -> Unit,
     onSynthesizeSelectedCue: () -> Unit,
+    onRetryFailedCues: () -> Unit,
+    onRetrySingleCue: (Int) -> Unit,
     onSynthesizeAllCues: () -> Unit,
     onCancelSynthesis: () -> Unit,
     onPlayCueAudio: (Int) -> Unit
@@ -538,6 +542,43 @@ fun VoiceAndSpeedPanel(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Prominent Retry Failed Banner when any dubbing cue failed
+        if (uiState.failedCueCount > 0 && !uiState.isSynthesizingBatch) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = RoseContainer,
+                border = BorderStroke(1.dp, RoseError),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Có ${uiState.failedCueCount} đoạn bị lỗi khi lồng tiếng",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = RoseError,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = onRetryFailedCues,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = RoseError,
+                            contentColor = ObsidianBg
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("editor_retry_failed_banner_button")
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Lồng lại lỗi", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         // Scope toggle: Selected Cue vs All Cues
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -577,11 +618,14 @@ fun VoiceAndSpeedPanel(
                 onSelectCue = onSelectCue
             )
 
-            // Active cue card with quick voice + speed summary and preview button
+            // Active cue card with quick voice + speed summary and preview/retry button
             Surface(
                 shape = MaterialTheme.shapes.medium,
                 color = StudioSurfaceElevated,
-                border = BorderStroke(1.dp, StudioOutline),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (selectedCue.dubbingState is CueDubbingState.Failed) RoseError else StudioOutline
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -602,25 +646,62 @@ fun VoiceAndSpeedPanel(
                             style = MaterialTheme.typography.labelSmall,
                             color = JadeSecondary
                         )
+                        val failed = selectedCue.dubbingState as? CueDubbingState.Failed
+                        if (failed != null) {
+                            Text(
+                                text = "Lỗi: ${failed.message}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RoseError,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     when (selectedCue.dubbingState) {
                         is CueDubbingState.Succeeded -> {
-                            FilledTonalButton(
-                                onClick = { onPlayCueAudio(uiState.selectedCueIndex) },
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = JadeContainer,
-                                    contentColor = JadeSecondary
-                                ),
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Nghe")
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilledTonalButton(
+                                    onClick = { onPlayCueAudio(uiState.selectedCueIndex) },
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = JadeContainer,
+                                        contentColor = JadeSecondary
+                                    ),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Nghe")
+                                }
+                                IconButton(
+                                    onClick = { onRetrySingleCue(uiState.selectedCueIndex) },
+                                    enabled = !uiState.isSynthesizingBatch,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "Lồng lại câu này", tint = AmberLight)
+                                }
                             }
                         }
 
                         CueDubbingState.Processing, CueDubbingState.Queued -> {
                             CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = AmberPrimary)
+                        }
+
+                        is CueDubbingState.Failed -> {
+                            FilledTonalButton(
+                                onClick = { onRetrySingleCue(uiState.selectedCueIndex) },
+                                enabled = !uiState.isSynthesizingBatch,
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = RoseContainer,
+                                    contentColor = RoseError
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("editor_retry_selected_cue_button")
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Lồng lại")
+                            }
                         }
 
                         else -> {
@@ -833,7 +914,7 @@ fun VoiceAndSpeedPanel(
             }
         }
 
-        // Batch concurrency + Generate All action
+        // Batch concurrency + Generate / Retry Failed actions
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -883,22 +964,46 @@ fun VoiceAndSpeedPanel(
                 }
             }
         } else {
-            Button(
-                onClick = onSynthesizeAllCues,
-                enabled = uiState.cues.isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AmberPrimary,
-                    contentColor = TextPrimary
-                ),
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 50.dp)
-                    .testTag("editor_synth_all_cues_button")
-            ) {
-                Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Tạo giọng AI cho toàn bộ (${uiState.cues.size} câu)")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (uiState.pendingOrFailedCueCount > 0 && uiState.synthesizedCueCount > 0) {
+                    Button(
+                        onClick = onRetryFailedCues,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = JadeSecondary,
+                            contentColor = ObsidianBg
+                        ),
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 50.dp)
+                            .testTag("editor_retry_failed_or_pending_button")
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Lồng tiếng lại ${uiState.pendingOrFailedCueCount} câu chưa xong / lỗi",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onSynthesizeAllCues,
+                    enabled = uiState.cues.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AmberPrimary,
+                        contentColor = TextPrimary
+                    ),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .testTag("editor_synth_all_cues_button")
+                ) {
+                    Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Tạo giọng AI cho toàn bộ (${uiState.cues.size} câu)")
+                }
             }
         }
     }
@@ -910,7 +1015,9 @@ fun AudioAndExportPanel(
     onOriginalVolumeChange: (Float) -> Unit,
     onDubbingVolumeChange: (Float) -> Unit,
     onToggleVoiceSync: (Boolean) -> Unit,
-    onExportVideoClick: () -> Unit,
+    onExportToMediaStore: () -> Unit,
+    onExportToSaf: () -> Unit,
+    onShareExportedVideo: () -> Unit,
     onCancelExport: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -982,8 +1089,16 @@ fun AudioAndExportPanel(
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Xuất video thành phẩm (.MP4)", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                val extrasSummary = buildList {
+                    if (uiState.blurConfig.enabled) add("Mờ phụ đề gốc")
+                    if (uiState.customTexts.isNotEmpty()) add("${uiState.customTexts.size} chữ+")
+                    if (abs(uiState.videoSpeed - 1.0f) > 0.02f) add("Tốc độ ${formatSpeedStr(uiState.videoSpeed)}x")
+                    if (uiState.isMirrored) add("Lật gương")
+                }.joinToString(" • ")
+
                 Text(
-                    text = "Gắn cứng ${uiState.cues.size} phụ đề (Font: ${uiState.selectedFont.displayName} • Mẫu: ${uiState.selectedTemplate.name}) & ${uiState.synthesizedCueCount}/${uiState.cues.size} câu lồng tiếng AI.",
+                    text = "Gắn cứng ${uiState.cues.size} phụ đề (${uiState.selectedFont.displayName}) & ${uiState.synthesizedCueCount}/${uiState.cues.size} câu lồng tiếng" +
+                        if (extrasSummary.isNotBlank()) " • $extrasSummary" else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -991,13 +1106,54 @@ fun AudioAndExportPanel(
                 when (val export = uiState.exportState) {
                     VideoExportState.Idle, is VideoExportState.Completed, is VideoExportState.Error -> {
                         if (export is VideoExportState.Error) {
-                            Text(export.message, style = MaterialTheme.typography.labelMedium, color = RoseError)
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = RoseContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = export.message,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = RoseError,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
                         } else if (export is VideoExportState.Completed) {
                             val mb = String.format(Locale.US, "%.1f MB", export.fileSizeBytes / (1024f * 1024f))
-                            Text("Đã xuất xong: ${export.fileName} ($mb)", style = MaterialTheme.typography.labelMedium, color = JadeSecondary)
+                            val loc = export.savedLocation ?: export.fileName
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = JadeContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Đã lưu: $loc ($mb)",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = JadeSecondary
+                                    )
+                                    if (!export.shareUriString.isNullOrBlank()) {
+                                        OutlinedButton(
+                                            onClick = onShareExportedVideo,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("editor_share_mp4_button")
+                                        ) {
+                                            Icon(androidx.compose.material.icons.Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Chia sẻ / Gửi video MP4")
+                                        }
+                                    }
+                                }
+                            }
                         }
+
                         Button(
-                            onClick = onExportVideoClick,
+                            onClick = onExportToMediaStore,
                             enabled = uiState.videoUri != null,
                             colors = ButtonDefaults.buttonColors(containerColor = JadeSecondary, contentColor = ObsidianBg),
                             shape = MaterialTheme.shapes.medium,
@@ -1008,7 +1164,21 @@ fun AudioAndExportPanel(
                         ) {
                             Icon(Icons.Default.MovieCreation, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Xuất Video MP4 hoàn chỉnh", fontWeight = FontWeight.Bold)
+                            Text("Lưu MP4 vào Movies/HanSub", fontWeight = FontWeight.Bold)
+                        }
+
+                        OutlinedButton(
+                            onClick = onExportToSaf,
+                            enabled = uiState.videoUri != null,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("editor_export_saf_mp4_button")
+                        ) {
+                            Icon(androidx.compose.material.icons.Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Chọn thư mục lưu riêng (.MP4)")
                         }
                     }
 

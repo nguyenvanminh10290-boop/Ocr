@@ -37,6 +37,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
@@ -116,6 +118,8 @@ fun DubbingScreen(
     onSeekAudio: (Long) -> Unit,
     onReplayAudio: () -> Unit,
     onSaveAudioClick: () -> Unit,
+    onSaveAudioAsClick: () -> Unit,
+    onShareAudioClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val hasStudioScript = studioCueCount > 0
@@ -196,10 +200,14 @@ fun DubbingScreen(
                         uiState.activeDownloadableUrls.size > 1,
                     playbackState = uiState.playbackState,
                     isSavingAudio = uiState.isSavingAudio,
+                    lastSavedSummary = uiState.lastSavedSummary,
+                    lastSaveError = uiState.lastSaveError,
                     onTogglePlayPause = onTogglePlayPause,
                     onSeekAudio = onSeekAudio,
                     onReplayAudio = onReplayAudio,
-                    onSaveAudioClick = onSaveAudioClick
+                    onSaveAudioClick = onSaveAudioClick,
+                    onSaveAudioAsClick = onSaveAudioAsClick,
+                    onShareAudioClick = onShareAudioClick
                 )
             }
 
@@ -1262,10 +1270,14 @@ private fun DubbingAudioPlayerCard(
     isBatchPlaylist: Boolean,
     playbackState: AudioPlaybackUiState,
     isSavingAudio: Boolean,
+    lastSavedSummary: String?,
+    lastSaveError: String?,
     onTogglePlayPause: () -> Unit,
     onSeekAudio: (Long) -> Unit,
     onReplayAudio: () -> Unit,
-    onSaveAudioClick: () -> Unit
+    onSaveAudioClick: () -> Unit,
+    onSaveAudioAsClick: () -> Unit,
+    onShareAudioClick: () -> Unit
 ) {
     Surface(
         modifier = Modifier
@@ -1416,10 +1428,13 @@ private fun DubbingAudioPlayerCard(
                 }
             }
 
-            OutlinedButton(
+            Button(
                 onClick = onSaveAudioClick,
                 enabled = !isSavingAudio,
-                border = BorderStroke(1.dp, AmberPrimary.copy(alpha = 0.6f)),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AmberPrimary,
+                    contentColor = TextPrimary
+                ),
                 shape = MaterialTheme.shapes.medium,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1430,13 +1445,12 @@ private fun DubbingAudioPlayerCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
-                        color = AmberLight
+                        color = TextPrimary
                     )
                 } else {
                     Icon(
                         imageVector = Icons.Default.Download,
                         contentDescription = null,
-                        tint = AmberLight,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -1444,10 +1458,72 @@ private fun DubbingAudioPlayerCard(
                 Text(
                     text = when {
                         isSavingAudio -> "Đang lưu file audio..."
-                        isBatchPlaylist -> "Lưu file audio ghép nối (.mp3)"
-                        else -> stringResource(R.string.dubbing_save_audio)
+                        isBatchPlaylist -> "Lưu MP3 ghép nối (Music/HanSub)"
+                        else -> "Lưu tệp MP3 (Music/HanSub)"
                     },
-                    color = AmberLight
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onSaveAudioAsClick,
+                    enabled = !isSavingAudio,
+                    border = BorderStroke(1.dp, StudioOutline),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("dubbing_save_as_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Save,
+                        contentDescription = null,
+                        tint = AmberLight,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Chọn thư mục", color = AmberLight, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                OutlinedButton(
+                    onClick = onShareAudioClick,
+                    enabled = !isSavingAudio,
+                    border = BorderStroke(1.dp, JadeSecondary.copy(alpha = 0.6f)),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("dubbing_share_audio_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Share,
+                        contentDescription = null,
+                        tint = JadeSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Chia sẻ .MP3", color = JadeSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            if (lastSavedSummary != null) {
+                Text(
+                    text = lastSavedSummary,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = JadeSecondary,
+                    modifier = Modifier.testTag("dubbing_saved_summary")
+                )
+            }
+            if (lastSaveError != null) {
+                Text(
+                    text = lastSaveError,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = RoseError,
+                    modifier = Modifier.testTag("dubbing_save_error")
                 )
             }
         }

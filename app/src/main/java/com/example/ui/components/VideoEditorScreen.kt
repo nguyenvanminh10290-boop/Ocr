@@ -24,13 +24,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BlurOn
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.FontDownload
 import androidx.compose.material.icons.filled.Forward5
 import androidx.compose.material.icons.filled.GraphicEq
@@ -50,6 +50,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -68,31 +69,30 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
 import androidx.media3.ui.compose.ContentFrame
 import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
-import com.example.editor.EditorCueItem
+import com.example.editor.CustomTextItem
 import com.example.editor.EditorFontItem
 import com.example.editor.EditorToolTab
 import com.example.editor.FontLibraryManager
 import com.example.editor.SubtitleAlign
 import com.example.editor.SubtitlePosition
 import com.example.editor.SubtitleStyleTemplate
+import com.example.editor.VideoExportState
 import com.example.editor.VoiceApplyScope
+import com.example.model.SubtitleRoi
 import com.example.ocr.SrtFormatter
-import com.example.tts.CueDubbingState
-import com.example.tts.VoiceOption
 import com.example.ui.VideoEditorUiState
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberLight
@@ -101,11 +101,10 @@ import com.example.ui.theme.JadeContainer
 import com.example.ui.theme.JadeSecondary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.RoseContainer
 import com.example.ui.theme.RoseError
 import com.example.ui.theme.StudioOutline
 import com.example.ui.theme.StudioSurface
-import com.example.ui.theme.StudioSurfaceElevated
-import com.example.ui.theme.StudioSurfaceHighlight
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -127,30 +126,47 @@ fun VideoEditorScreen(
     onSeekTo: (Long) -> Unit,
     onStepTimeline: (Long) -> Unit,
     onSelectAndSeekCue: (Int) -> Unit,
+    onUpdateCueTiming: (Int, Long, Long) -> Unit,
+    onShiftCueTiming: (Int, Long) -> Unit,
     onSelectToolTab: (EditorToolTab) -> Unit,
     onUpdateCueText: (Int, String) -> Unit,
     onUpdatePosition: (SubtitlePosition) -> Unit,
     onUpdateScale: (Float) -> Unit,
     onUpdateAlign: (SubtitleAlign) -> Unit,
+    onSetBlurEnabled: (Boolean) -> Unit,
+    onUpdateBlurRegion: (SubtitleRoi) -> Unit,
+    onSetBlurIntensity: (Float) -> Unit,
+    onResetBlurRegion: () -> Unit,
+    onAddCustomText: (String, Long, Long, SubtitlePosition, String, Int?) -> Unit,
+    onUpdateCustomText: (CustomTextItem) -> Unit,
+    onUpdateCustomTextPosition: (String, SubtitlePosition) -> Unit,
+    onSelectCustomText: (String?) -> Unit,
+    onDeleteCustomText: (String) -> Unit,
+    onVideoSpeedChange: (Float) -> Unit,
+    onToggleMirror: () -> Unit,
     onSelectFont: (String) -> Unit,
     onDeleteCustomFont: (EditorFontItem) -> Unit,
     onSelectTemplate: (SubtitleStyleTemplate) -> Unit,
     onSelectCustomTextColor: (Int?) -> Unit,
     onScopeChange: (VoiceApplyScope) -> Unit,
-    onAssignVoice: (VoiceOption) -> Unit,
+    onAssignVoice: (com.example.tts.VoiceOption) -> Unit,
     onApplyVoiceToAll: () -> Unit,
     onAssignSpeed: (Float) -> Unit,
     onApplySpeedToAll: () -> Unit,
     onConcurrencyChange: (Int) -> Unit,
     onRefreshVoices: () -> Unit,
     onSynthesizeSelectedCue: () -> Unit,
+    onRetryFailedCues: () -> Unit,
+    onRetrySingleCue: (Int) -> Unit,
     onSynthesizeAllCues: () -> Unit,
     onCancelSynthesis: () -> Unit,
     onPlayCueAudio: (Int) -> Unit,
     onOriginalVolumeChange: (Float) -> Unit,
     onDubbingVolumeChange: (Float) -> Unit,
     onToggleVoiceSync: (Boolean) -> Unit,
-    onExportVideoClick: () -> Unit,
+    onExportToMediaStore: () -> Unit,
+    onExportToSaf: () -> Unit,
+    onShareExportedVideo: () -> Unit,
     onCancelExport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -187,16 +203,28 @@ fun VideoEditorScreen(
                         onPickVideo = onPickVideo,
                         onPickSrtFile = onPickSrtFile,
                         onImportFromStudio = onImportFromStudio,
-                        onExportClick = onExportVideoClick
+                        onExportClick = onExportToMediaStore
+                    )
+                    EditorExportProgressBanner(
+                        exportState = uiState.exportState,
+                        onShareExportedVideo = onShareExportedVideo,
+                        onCancelExport = onCancelExport
                     )
                     EditorStageAndTimelineSection(
                         uiState = uiState,
                         videoPlayer = videoPlayer,
                         onUpdatePosition = onUpdatePosition,
+                        onUpdateBlurRegion = onUpdateBlurRegion,
+                        onSelectCustomText = { onSelectCustomText(it) },
+                        onUpdateCustomTextPosition = onUpdateCustomTextPosition,
                         onTogglePlayPause = onTogglePlayPause,
                         onSeekTo = onSeekTo,
                         onStepTimeline = onStepTimeline,
-                        onSelectAndSeekCue = onSelectAndSeekCue
+                        onSelectAndSeekCue = onSelectAndSeekCue,
+                        onUpdateCueTiming = onUpdateCueTiming,
+                        onShiftCueTiming = onShiftCueTiming,
+                        onRetryFailedCues = onRetryFailedCues,
+                        onRetrySingleCue = onRetrySingleCue
                     )
                 }
 
@@ -208,6 +236,7 @@ fun VideoEditorScreen(
                 ) {
                     CapCutToolDock(
                         activeTab = uiState.activeToolTab,
+                        failedCueCount = uiState.failedCueCount,
                         onSelectTab = onSelectToolTab
                     )
                     Surface(
@@ -231,6 +260,15 @@ fun VideoEditorScreen(
                                 onUpdatePosition = onUpdatePosition,
                                 onUpdateScale = onUpdateScale,
                                 onUpdateAlign = onUpdateAlign,
+                                onSetBlurEnabled = onSetBlurEnabled,
+                                onSetBlurIntensity = onSetBlurIntensity,
+                                onResetBlurRegion = onResetBlurRegion,
+                                onAddCustomText = onAddCustomText,
+                                onUpdateCustomText = onUpdateCustomText,
+                                onSelectCustomText = onSelectCustomText,
+                                onDeleteCustomText = onDeleteCustomText,
+                                onVideoSpeedChange = onVideoSpeedChange,
+                                onToggleMirror = onToggleMirror,
                                 onSelectFont = onSelectFont,
                                 onImportTtfFont = onImportTtfFont,
                                 onDeleteCustomFont = onDeleteCustomFont,
@@ -244,13 +282,17 @@ fun VideoEditorScreen(
                                 onConcurrencyChange = onConcurrencyChange,
                                 onRefreshVoices = onRefreshVoices,
                                 onSynthesizeSelectedCue = onSynthesizeSelectedCue,
+                                onRetryFailedCues = onRetryFailedCues,
+                                onRetrySingleCue = onRetrySingleCue,
                                 onSynthesizeAllCues = onSynthesizeAllCues,
                                 onCancelSynthesis = onCancelSynthesis,
                                 onPlayCueAudio = onPlayCueAudio,
                                 onOriginalVolumeChange = onOriginalVolumeChange,
                                 onDubbingVolumeChange = onDubbingVolumeChange,
                                 onToggleVoiceSync = onToggleVoiceSync,
-                                onExportVideoClick = onExportVideoClick,
+                                onExportToMediaStore = onExportToMediaStore,
+                                onExportToSaf = onExportToSaf,
+                                onShareExportedVideo = onShareExportedVideo,
                                 onCancelExport = onCancelExport
                             )
                         }
@@ -271,21 +313,34 @@ fun VideoEditorScreen(
                     onPickVideo = onPickVideo,
                     onPickSrtFile = onPickSrtFile,
                     onImportFromStudio = onImportFromStudio,
-                    onExportClick = onExportVideoClick
+                    onExportClick = onExportToMediaStore
+                )
+                EditorExportProgressBanner(
+                    exportState = uiState.exportState,
+                    onShareExportedVideo = onShareExportedVideo,
+                    onCancelExport = onCancelExport
                 )
 
                 EditorStageAndTimelineSection(
                     uiState = uiState,
                     videoPlayer = videoPlayer,
                     onUpdatePosition = onUpdatePosition,
+                    onUpdateBlurRegion = onUpdateBlurRegion,
+                    onSelectCustomText = { onSelectCustomText(it) },
+                    onUpdateCustomTextPosition = onUpdateCustomTextPosition,
                     onTogglePlayPause = onTogglePlayPause,
                     onSeekTo = onSeekTo,
                     onStepTimeline = onStepTimeline,
-                    onSelectAndSeekCue = onSelectAndSeekCue
+                    onSelectAndSeekCue = onSelectAndSeekCue,
+                    onUpdateCueTiming = onUpdateCueTiming,
+                    onShiftCueTiming = onShiftCueTiming,
+                    onRetryFailedCues = onRetryFailedCues,
+                    onRetrySingleCue = onRetrySingleCue
                 )
 
                 CapCutToolDock(
                     activeTab = uiState.activeToolTab,
+                    failedCueCount = uiState.failedCueCount,
                     onSelectTab = onSelectToolTab
                 )
 
@@ -303,6 +358,15 @@ fun VideoEditorScreen(
                             onUpdatePosition = onUpdatePosition,
                             onUpdateScale = onUpdateScale,
                             onUpdateAlign = onUpdateAlign,
+                            onSetBlurEnabled = onSetBlurEnabled,
+                            onSetBlurIntensity = onSetBlurIntensity,
+                            onResetBlurRegion = onResetBlurRegion,
+                            onAddCustomText = onAddCustomText,
+                            onUpdateCustomText = onUpdateCustomText,
+                            onSelectCustomText = onSelectCustomText,
+                            onDeleteCustomText = onDeleteCustomText,
+                            onVideoSpeedChange = onVideoSpeedChange,
+                            onToggleMirror = onToggleMirror,
                             onSelectFont = onSelectFont,
                             onImportTtfFont = onImportTtfFont,
                             onDeleteCustomFont = onDeleteCustomFont,
@@ -316,18 +380,112 @@ fun VideoEditorScreen(
                             onConcurrencyChange = onConcurrencyChange,
                             onRefreshVoices = onRefreshVoices,
                             onSynthesizeSelectedCue = onSynthesizeSelectedCue,
+                            onRetryFailedCues = onRetryFailedCues,
+                            onRetrySingleCue = onRetrySingleCue,
                             onSynthesizeAllCues = onSynthesizeAllCues,
                             onCancelSynthesis = onCancelSynthesis,
                             onPlayCueAudio = onPlayCueAudio,
                             onOriginalVolumeChange = onOriginalVolumeChange,
                             onDubbingVolumeChange = onDubbingVolumeChange,
                             onToggleVoiceSync = onToggleVoiceSync,
-                            onExportVideoClick = onExportVideoClick,
+                            onExportToMediaStore = onExportToMediaStore,
+                            onExportToSaf = onExportToSaf,
+                            onShareExportedVideo = onShareExportedVideo,
                             onCancelExport = onCancelExport
                         )
                     }
                 }
                 Spacer(modifier = Modifier.height(14.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorExportProgressBanner(
+    exportState: VideoExportState,
+    onShareExportedVideo: () -> Unit,
+    onCancelExport: () -> Unit
+) {
+    when (exportState) {
+        VideoExportState.Idle -> Unit
+        is VideoExportState.Preparing -> {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = AmberContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = AmberPrimary)
+                    Text(exportState.message, style = MaterialTheme.typography.labelMedium, color = AmberLight)
+                }
+            }
+        }
+        is VideoExportState.Exporting -> {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = StudioSurface,
+                border = BorderStroke(1.dp, JadeSecondary),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LinearProgressIndicator(
+                        progress = { (exportState.progressPercent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = JadeSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Đang xuất MP4: ${exportState.progressPercent}%", style = MaterialTheme.typography.labelMedium, color = JadeSecondary)
+                        OutlinedButton(onClick = onCancelExport, modifier = Modifier.heightIn(min = 40.dp)) {
+                            Text("Hủy")
+                        }
+                    }
+                }
+            }
+        }
+        is VideoExportState.Completed -> {
+            val mb = String.format(Locale.US, "%.1f MB", exportState.fileSizeBytes / (1024f * 1024f))
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = JadeContainer,
+                border = BorderStroke(1.dp, JadeSecondary),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Đã lưu: ${exportState.savedLocation ?: exportState.fileName} ($mb)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = JadeSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!exportState.shareUriString.isNullOrBlank()) {
+                        OutlinedButton(onClick = onShareExportedVideo, modifier = Modifier.heightIn(min = 40.dp)) {
+                            Text("Chia sẻ")
+                        }
+                    }
+                }
+            }
+        }
+        is VideoExportState.Error -> {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = RoseContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = exportState.message,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = RoseError,
+                    modifier = Modifier.padding(10.dp)
+                )
             }
         }
     }
@@ -374,7 +532,7 @@ private fun EmptyVideoEditorHero(
                     color = TextPrimary
                 )
                 Text(
-                    text = "Kéo đặt vị trí phụ đề trực tiếp trên video, chọn thư viện font & file .TTF, mẫu chữ CapCut, tốc độ & giọng đọc riêng cho từng câu rồi xuất MP4.",
+                    text = "Chỉnh thời gian phụ đề trực tiếp trên timeline, làm mờ chữ Trung gốc, thêm chữ tùy ý, tốc độ video, lật gương & lồng tiếng từng câu rồi xuất MP4.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
@@ -493,10 +651,17 @@ private fun EditorStageAndTimelineSection(
     uiState: VideoEditorUiState,
     videoPlayer: Player,
     onUpdatePosition: (SubtitlePosition) -> Unit,
+    onUpdateBlurRegion: (SubtitleRoi) -> Unit,
+    onSelectCustomText: (String) -> Unit,
+    onUpdateCustomTextPosition: (String, SubtitlePosition) -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onStepTimeline: (Long) -> Unit,
-    onSelectAndSeekCue: (Int) -> Unit
+    onSelectAndSeekCue: (Int) -> Unit,
+    onUpdateCueTiming: (Int, Long, Long) -> Unit,
+    onShiftCueTiming: (Int, Long) -> Unit,
+    onRetryFailedCues: () -> Unit,
+    onRetrySingleCue: (Int) -> Unit
 ) {
     val context = LocalContext.current
     val previewCue = uiState.activeTimelineCue ?: uiState.selectedCue
@@ -504,7 +669,7 @@ private fun EditorStageAndTimelineSection(
         FontLibraryManager.resolveComposeFontFamily(context, uiState.selectedFont)
     }
 
-    // 1. CapCut Video Canvas with Live Draggable Styled Subtitle
+    // 1. CapCut Video Canvas with Mirror + Blur Region + Subtitle + Custom Texts
     Surface(
         shape = MaterialTheme.shapes.large,
         color = Color.Black,
@@ -534,7 +699,11 @@ private fun EditorStageAndTimelineSection(
                     if (uiState.playbackError == null) {
                         ContentFrame(
                             player = videoPlayer,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = if (uiState.isMirrored) -1f else 1f
+                                },
                             surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
                             contentScale = ContentScale.Fit
                         )
@@ -544,6 +713,28 @@ private fun EditorStageAndTimelineSection(
                         }
                     }
 
+                    // Blur region overlay for hiding original Chinese subtitles
+                    StageBlurOverlayBox(
+                        blurConfig = uiState.blurConfig,
+                        editable = uiState.activeToolTab == EditorToolTab.BLUR_AND_TEXT,
+                        onRegionChange = onUpdateBlurRegion,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("editor_blur_stage_overlay")
+                    )
+
+                    // Custom free-form text overlays
+                    StageCustomTextOverlayLayer(
+                        activeItems = uiState.activeCustomTextsAtPlayhead,
+                        selectedCustomTextId = uiState.selectedCustomTextId,
+                        fontFamily = fontFamily,
+                        editable = uiState.activeToolTab == EditorToolTab.BLUR_AND_TEXT,
+                        onSelectCustomText = onSelectCustomText,
+                        onUpdateCustomTextPosition = onUpdateCustomTextPosition,
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    // Main Subtitle Layer (active cue on stage)
                     DraggableCapCutSubtitleLayer(
                         subtitleText = previewCue?.subtitleText.orEmpty(),
                         position = uiState.subtitlePosition,
@@ -629,20 +820,32 @@ private fun EditorStageAndTimelineSection(
                     Text(
                         text = "${uiState.synthesizedCueCount}/${uiState.cues.size} giọng",
                         style = MaterialTheme.typography.labelSmall,
-                        color = JadeSecondary
+                        color = if (uiState.failedCueCount > 0) RoseError else JadeSecondary
                     )
                 }
             }
         }
     }
 
-    // 3. CapCut Multi-Track Timeline (Video / Subtitle / Voiceover)
+    // 3. Proportional CapCut Multi-Track Timeline
     CapCutMultiTrackTimeline(
         cues = uiState.cues,
+        customTexts = uiState.customTexts,
         selectedCueIndex = uiState.selectedCueIndex,
+        selectedCustomTextId = uiState.selectedCustomTextId,
         currentPositionMs = uiState.currentPositionMs,
         durationMs = uiState.durationMs,
-        onSelectCue = onSelectAndSeekCue
+        videoSpeed = uiState.videoSpeed,
+        isMirrored = uiState.isMirrored,
+        failedCueCount = uiState.failedCueCount,
+        isSynthesizingBatch = uiState.isSynthesizingBatch,
+        onSeekTo = onSeekTo,
+        onSelectCue = onSelectAndSeekCue,
+        onUpdateCueTiming = onUpdateCueTiming,
+        onShiftCueTiming = onShiftCueTiming,
+        onSelectCustomText = { onSelectCustomText(it) },
+        onRetryFailedCues = onRetryFailedCues,
+        onRetrySingleCue = onRetrySingleCue
     )
 }
 
@@ -676,14 +879,12 @@ private fun DraggableCapCutSubtitleLayer(
                         val h = containerSize.height.toFloat().coerceAtLeast(1f)
                         var nextX = (currentPos.xFraction + dragAmount.x / w).coerceIn(0.08f, 0.92f)
                         val nextY = (currentPos.yFraction + dragAmount.y / h).coerceIn(0.08f, 0.92f)
-                        // Subtle CapCut-style magnetic snap to horizontal center
                         if (abs(nextX - 0.5f) < 0.025f) nextX = 0.5f
                         currentOnChange(currentPos.copy(xFraction = nextX, yFraction = nextY))
                     }
                 )
             }
     ) {
-        // Alignment guidelines when dragging like CapCut
         if (isDragging) {
             val isCenteredX = abs(position.xFraction - 0.5f) < 0.02f
             val isCenteredY = abs(position.yFraction - 0.5f) < 0.03f
@@ -721,7 +922,7 @@ private fun DraggableCapCutSubtitleLayer(
                     .onSizeChanged { textBoxSize = it }
                     .border(
                         width = if (isDragging) 1.5.dp else 1.dp,
-                        color = if (isDragging) AmberPrimary else Color.White.copy(alpha = 0.25f),
+                        color = if (isDragging) AmberPrimary else Color.White.copy(alpha = 0.4f),
                         shape = RoundedCornerShape(6.dp)
                     )
                     .padding(horizontal = 4.dp, vertical = 2.dp)
@@ -739,209 +940,9 @@ private fun DraggableCapCutSubtitleLayer(
 }
 
 @Composable
-private fun CapCutMultiTrackTimeline(
-    cues: List<EditorCueItem>,
-    selectedCueIndex: Int,
-    currentPositionMs: Long,
-    durationMs: Long,
-    onSelectCue: (Int) -> Unit
-) {
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = StudioSurface,
-        border = BorderStroke(1.dp, StudioOutline),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Timeline Đa Track (Phụ đề & Lồng tiếng)",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = TextPrimary
-                )
-                Text(
-                    text = "Chạm câu để chỉnh sửa",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted
-                )
-            }
-
-            // Video Track strip
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                TrackBadge(label = "V", color = StudioSurfaceHighlight)
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(22.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(StudioSurfaceElevated)
-                        .border(1.dp, StudioOutline, RoundedCornerShape(6.dp))
-                ) {
-                    val progress = if (durationMs > 0L) {
-                        (currentPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                    } else 0f
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(progress)
-                            .background(AmberPrimary.copy(alpha = 0.28f))
-                    )
-                    Text(
-                        text = "Track Video • ${SrtFormatter.formatCompactTime(durationMs)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondary,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .padding(horizontal = 8.dp)
-                    )
-                }
-            }
-
-            if (cues.isEmpty()) {
-                Text(
-                    text = "Chưa có block phụ đề trên timeline. Bấm 'Nạp .SRT' hoặc 'Đồng bộ Studio'.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextMuted
-                )
-            } else {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("editor_timeline_cues_row")
-                ) {
-                    itemsIndexed(cues, key = { idx, item -> "${idx}_${item.id}" }) { idx, cue ->
-                        val isSelected = idx == selectedCueIndex
-                        val isActiveAtPlayhead = currentPositionMs in cue.startMs..cue.endMs
-                        val speedLabel = String.format(Locale.US, "%.2f", cue.speechSpeed)
-                            .trimEnd('0')
-                            .trimEnd('.')
-
-                        val voiceStatusColor = when (cue.dubbingState) {
-                            is CueDubbingState.Succeeded -> JadeSecondary
-                            CueDubbingState.Processing, CueDubbingState.Queued -> AmberLight
-                            is CueDubbingState.Failed -> RoseError
-                            CueDubbingState.Idle -> TextMuted
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = when {
-                                isSelected -> AmberContainer
-                                isActiveAtPlayhead -> JadeContainer
-                                else -> StudioSurfaceElevated
-                            },
-                            border = BorderStroke(
-                                width = if (isSelected) 1.5.dp else 1.dp,
-                                color = when {
-                                    isSelected -> AmberPrimary
-                                    isActiveAtPlayhead -> JadeSecondary
-                                    else -> StudioOutline
-                                }
-                            ),
-                            modifier = Modifier
-                                .width(136.dp)
-                                .clickable { onSelectCue(idx) }
-                                .testTag("editor_timeline_cue_${cue.index}")
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                // Subtitle track block
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "T #${cue.index}",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = JetBrainsMonoFontFamily
-                                        ),
-                                        color = if (isSelected) AmberLight else JadeSecondary
-                                    )
-                                    Text(
-                                        text = SrtFormatter.formatCompactTime(cue.startMs),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                        color = TextMuted
-                                    )
-                                }
-                                Text(
-                                    text = cue.subtitleText,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                // Voiceover mini track pill inside timeline block
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = ObsidianBg.copy(alpha = 0.7f),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "♪ ${cue.effectiveVoiceLabel}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = voiceStatusColor,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            text = "${speedLabel}x",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                            color = AmberLight
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TrackBadge(label: String, color: Color) {
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = color,
-        modifier = Modifier.size(22.dp)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = TextPrimary
-            )
-        }
-    }
-}
-
-@Composable
 private fun CapCutToolDock(
     activeTab: EditorToolTab,
+    failedCueCount: Int,
     onSelectTab: (EditorToolTab) -> Unit
 ) {
     Row(
@@ -954,17 +955,28 @@ private fun CapCutToolDock(
             val selected = tab == activeTab
             val icon = when (tab) {
                 EditorToolTab.SUBTITLE_POSITION -> Icons.Default.OpenWith
+                EditorToolTab.BLUR_AND_TEXT -> Icons.Default.BlurOn
+                EditorToolTab.VIDEO_TRANSFORM -> Icons.Default.Flip
                 EditorToolTab.FONT_LIBRARY -> Icons.Default.FontDownload
                 EditorToolTab.STYLE_TEMPLATES -> Icons.Default.AutoAwesome
                 EditorToolTab.VOICE_SPEED -> Icons.Default.RecordVoiceOver
                 EditorToolTab.AUDIO_EXPORT -> Icons.Default.GraphicEq
+            }
+            val labelText = if (tab == EditorToolTab.VOICE_SPEED && failedCueCount > 0) {
+                "${tab.label} ($failedCueCount)"
+            } else {
+                tab.label
             }
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = if (selected) AmberContainer else StudioSurface,
                 border = BorderStroke(
                     width = if (selected) 1.5.dp else 1.dp,
-                    color = if (selected) AmberPrimary else StudioOutline
+                    color = when {
+                        selected -> AmberPrimary
+                        tab == EditorToolTab.VOICE_SPEED && failedCueCount > 0 -> RoseError
+                        else -> StudioOutline
+                    }
                 ),
                 modifier = Modifier
                     .heightIn(min = 52.dp)
@@ -979,13 +991,21 @@ private fun CapCutToolDock(
                     Icon(
                         imageVector = icon,
                         contentDescription = tab.label,
-                        tint = if (selected) AmberPrimary else TextSecondary,
+                        tint = when {
+                            selected -> AmberPrimary
+                            tab == EditorToolTab.VOICE_SPEED && failedCueCount > 0 -> RoseError
+                            else -> TextSecondary
+                        },
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = tab.label,
+                        text = labelText,
                         style = MaterialTheme.typography.labelLarge,
-                        color = if (selected) AmberLight else TextPrimary
+                        color = when {
+                            selected -> AmberLight
+                            tab == EditorToolTab.VOICE_SPEED && failedCueCount > 0 -> RoseError
+                            else -> TextPrimary
+                        }
                     )
                 }
             }
@@ -1001,26 +1021,39 @@ private fun ActiveEditorToolContent(
     onUpdatePosition: (SubtitlePosition) -> Unit,
     onUpdateScale: (Float) -> Unit,
     onUpdateAlign: (SubtitleAlign) -> Unit,
+    onSetBlurEnabled: (Boolean) -> Unit,
+    onSetBlurIntensity: (Float) -> Unit,
+    onResetBlurRegion: () -> Unit,
+    onAddCustomText: (String, Long, Long, SubtitlePosition, String, Int?) -> Unit,
+    onUpdateCustomText: (CustomTextItem) -> Unit,
+    onSelectCustomText: (String?) -> Unit,
+    onDeleteCustomText: (String) -> Unit,
+    onVideoSpeedChange: (Float) -> Unit,
+    onToggleMirror: () -> Unit,
     onSelectFont: (String) -> Unit,
     onImportTtfFont: () -> Unit,
     onDeleteCustomFont: (EditorFontItem) -> Unit,
     onSelectTemplate: (SubtitleStyleTemplate) -> Unit,
     onSelectCustomTextColor: (Int?) -> Unit,
     onScopeChange: (VoiceApplyScope) -> Unit,
-    onAssignVoice: (VoiceOption) -> Unit,
+    onAssignVoice: (com.example.tts.VoiceOption) -> Unit,
     onApplyVoiceToAll: () -> Unit,
     onAssignSpeed: (Float) -> Unit,
     onApplySpeedToAll: () -> Unit,
     onConcurrencyChange: (Int) -> Unit,
     onRefreshVoices: () -> Unit,
     onSynthesizeSelectedCue: () -> Unit,
+    onRetryFailedCues: () -> Unit,
+    onRetrySingleCue: (Int) -> Unit,
     onSynthesizeAllCues: () -> Unit,
     onCancelSynthesis: () -> Unit,
     onPlayCueAudio: (Int) -> Unit,
     onOriginalVolumeChange: (Float) -> Unit,
     onDubbingVolumeChange: (Float) -> Unit,
     onToggleVoiceSync: (Boolean) -> Unit,
-    onExportVideoClick: () -> Unit,
+    onExportToMediaStore: () -> Unit,
+    onExportToSaf: () -> Unit,
+    onShareExportedVideo: () -> Unit,
     onCancelExport: () -> Unit
 ) {
     when (uiState.activeToolTab) {
@@ -1032,6 +1065,28 @@ private fun ActiveEditorToolContent(
                 onUpdatePosition = onUpdatePosition,
                 onUpdateScale = onUpdateScale,
                 onUpdateAlign = onUpdateAlign
+            )
+        }
+
+        EditorToolTab.BLUR_AND_TEXT -> {
+            BlurAndCustomTextPanel(
+                uiState = uiState,
+                onSetBlurEnabled = onSetBlurEnabled,
+                onSetBlurIntensity = onSetBlurIntensity,
+                onResetBlurRegion = onResetBlurRegion,
+                onAddCustomText = onAddCustomText,
+                onUpdateCustomText = onUpdateCustomText,
+                onSelectCustomText = onSelectCustomText,
+                onDeleteCustomText = onDeleteCustomText
+            )
+        }
+
+        EditorToolTab.VIDEO_TRANSFORM -> {
+            VideoTransformPanel(
+                videoSpeed = uiState.videoSpeed,
+                isMirrored = uiState.isMirrored,
+                onVideoSpeedChange = onVideoSpeedChange,
+                onToggleMirror = onToggleMirror
             )
         }
 
@@ -1067,6 +1122,8 @@ private fun ActiveEditorToolContent(
                 onConcurrencyChange = onConcurrencyChange,
                 onRefreshVoices = onRefreshVoices,
                 onSynthesizeSelectedCue = onSynthesizeSelectedCue,
+                onRetryFailedCues = onRetryFailedCues,
+                onRetrySingleCue = onRetrySingleCue,
                 onSynthesizeAllCues = onSynthesizeAllCues,
                 onCancelSynthesis = onCancelSynthesis,
                 onPlayCueAudio = onPlayCueAudio
@@ -1079,7 +1136,9 @@ private fun ActiveEditorToolContent(
                 onOriginalVolumeChange = onOriginalVolumeChange,
                 onDubbingVolumeChange = onDubbingVolumeChange,
                 onToggleVoiceSync = onToggleVoiceSync,
-                onExportVideoClick = onExportVideoClick,
+                onExportToMediaStore = onExportToMediaStore,
+                onExportToSaf = onExportToSaf,
+                onShareExportedVideo = onShareExportedVideo,
                 onCancelExport = onCancelExport
             )
         }

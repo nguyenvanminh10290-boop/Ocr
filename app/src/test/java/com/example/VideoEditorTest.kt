@@ -171,4 +171,184 @@ class VideoEditorTest {
             coordinator.release()
         }
     }
+
+    @Test
+    fun retryFailedCuesAndRetrySingleCueRecoverWithoutClearingSucceededCues() = runTest {
+        var shouldFailCue2 = true
+        val repo = object : TtsRepository {
+            val synthesizedTexts = mutableListOf<String>()
+            var counter = 0
+
+            override suspend fun fetchVoices(language: String): Result<List<VoiceOption>> = Result.success(
+                listOf(VoiceOption("voice_a", "Giọng Nữ", "vi-VN"))
+            )
+
+            override suspend fun createTtsJob(
+                text: String,
+                voiceId: String,
+                language: String,
+                speed: Float
+            ): Result<TtsCreateResponseDto> {
+                synthesizedTexts += text
+                if (shouldFailCue2 && text == "Câu lỗi") {
+                    return Result.failure(IllegalStateException("Máy chủ bận ở câu 2"))
+                }
+                return Result.success(TtsCreateResponseDto("job_${++counter}", "queued"))
+            }
+
+            override suspend fun getTtsJobStatus(jobId: String): Result<TtsJobStatusResponseDto> {
+                return Result.success(
+                    TtsJobStatusResponseDto(
+                        job_id = jobId,
+                        status = "succeeded",
+                        audio_url = "https://tts.hansub.app/api/v1/tts/$jobId/audio"
+                    )
+                )
+            }
+
+            override suspend fun saveAudioToUri(
+                context: Context,
+                audioUrl: String,
+                destinationUri: Uri
+            ): Result<Long> = Result.success(512L)
+        }
+
+        val coordinator = VideoEditorCoordinator(
+            scope = this,
+            ttsRepository = repo,
+            pollingConfig = TtsPollingConfig(initialDelayMs = 1L, maxDelayMs = 2L)
+        )
+        try {
+            coordinator.loadVoices()
+            advanceUntilIdle()
+
+            coordinator.syncFromStudio(
+                videoUri = null,
+                videoTitle = "retry.mp4",
+                durationMs = 5000L,
+                aspectRatio = 9f / 16f,
+                studioCues = listOf(
+                    SubtitleCue(id = "c1", index = 1, startMs = 0L, endMs = 2000L, text = "一", translatedText = "Câu ổn"),
+                    SubtitleCue(id = "c2", index = 2, startMs = 2000L, endMs = 4000L, text = "二", translatedText = "Câu lỗi")
+                )
+            )
+
+            coordinator.synthesizeAllCues()
+            advanceUntilIdle()
+
+            assertEquals(1, coordinator.uiState.value.synthesizedCueCount)
+            assertEquals(1, coordinator.uiState.value.failedCueCount)
+            assertTrue(coordinator.uiState.value.cues[0].dubbingState is CueDubbingState.Succeeded)
+            assertTrue(coordinator.uiState.value.cues[1].dubbingState is CueDubbingState.Failed)
+
+            // Retry only failed cues -> should only call TTS for "Câu lỗi"
+            shouldFailCue2 = false
+            repo.synthesizedTexts.clear()
+            coordinator.retryFailedCues()
+            advanceUntilIdle()
+
+            assertEquals(listOf("Câu lỗi"), repo.synthesizedTexts)
+            assertEquals(2, coordinator.uiState.value.synthesizedCueCount)
+            assertEquals(0, coordinator.uiState.value.failedCueCount)
+
+            // Single-cue re-dub preserves other cues
+            repo.synthesizedTexts.clear()
+            coordinator.retrySingleCue(0)
+            advanceUntilIdle()
+            assertEquals(listOf("Câu ổn"), repo.synthesizedTexts)
+            assertEquals(2, coordinator.uiState.value.synthesizedCueCount)
+        } finally {
+            coordinator.release()
+        }
+    }
+
+    @Test
+    fun timelineCueTimingUpdateAndShiftRespectBoundsAndPreventOverlap() = runTest {
+        val coordinator = VideoEditorCoordinator(
+            scope = this,
+            ttsRepository = EditorRecordingTtsRepository()
+        )
+        try {
+            coordinator.syncFromStudio(
+                videoUri = null,
+                videoTitle = "timing.mp4",
+                durationMs = 6000L,
+                aspectRatio = 9f / 16f,
+                studioCues = listOf(
+                    SubtitleCue(id = "c1", index = 1, startMs = 0L, endMs = 2000L, text = "一", translatedText = "A"),
+                    SubtitleCue(id = "c2", index = 2, startMs = 2400L, endMs = 4000L, text = "二", translatedText = "B")
+                )
+            )
+
+            // Drag cue #2 left edge past cue #1 end -> clamped at 2000ms
+            coordinator.updateCueTiming(1, newStartMs = 1500L, newEndMs = 4500L)
+            assertEquals(2000L, coordinator.uiState.value.cues[1].startMs)
+            assertEquals(4500L, coordinator.uiState.value.cues[1].endMs)
+
+            // Shift cue #1 right past cue #2 start -> capped cleanly so cue #1 stays 2000ms long?
+            // Since cue #2 starts at 2000ms, shifting cue #1 keeps it within [0..2000]
+            coordinator.shiftCueTiming(0, 400L)
+            assertEquals(0L, coordinator.uiState.value.cues[0].startMs)
+            assertEquals(2000L, coordinator.uiState.value.cues[0].endMs)
+
+            // Enforce minimum 250ms cue duration
+            coordinator.updateCueTiming(1, newStartMs = 4450L, newEndMs = 4500L)
+            assertTrue(
+                coordinator.uiState.value.cues[1].endMs - coordinator.uiState.value.cues[1].startMs >= 250L
+            )
+        } finally {
+            coordinator.release()
+        }
+    }
+
+    @Test
+    fun blurConfigCustomTextVideoSpeedAndMirrorStateUpdatesWorkCorrectly() = runTest {
+        val speedCalls = mutableListOf<Float>()
+        val coordinator = VideoEditorCoordinator(
+            scope = this,
+            ttsRepository = EditorRecordingTtsRepository(),
+            onUpdateVideoPlaybackSpeed = { speedCalls += it }
+        )
+        try {
+            coordinator.syncFromStudio(
+                videoUri = null,
+                videoTitle = "fx.mp4",
+                durationMs = 10_000L,
+                aspectRatio = 9f / 16f,
+                studioCues = emptyList(),
+                studioRoi = com.example.model.SubtitleRoi(0.1f, 0.75f, 0.9f, 0.90f)
+            )
+            // Initial blur region adopts Studio OCR ROI
+            assertEquals(0.75f, coordinator.uiState.value.blurConfig.region.top, 0.001f)
+
+            coordinator.setBlurEnabled(true)
+            coordinator.setBlurIntensity(2.5f)
+            assertTrue(coordinator.uiState.value.blurConfig.enabled)
+            assertEquals(1.0f, coordinator.uiState.value.blurConfig.intensity, 0.001f)
+
+            coordinator.addCustomText("Review xe", startMs = 500L, endMs = 4000L)
+            assertEquals(1, coordinator.uiState.value.customTexts.size)
+            val textId = coordinator.uiState.value.customTexts.first().id
+            assertEquals(textId, coordinator.uiState.value.selectedCustomTextId)
+
+            coordinator.updateCustomText(id = textId, text = "Xe sang 2026")
+            assertEquals("Xe sang 2026", coordinator.uiState.value.customTexts.first().text)
+
+            coordinator.deleteCustomText(textId)
+            assertTrue(coordinator.uiState.value.customTexts.isEmpty())
+
+            coordinator.setVideoSpeed(2.5f)
+            assertEquals(2.0f, coordinator.uiState.value.videoSpeed, 0.001f)
+            assertEquals(2.0f, speedCalls.last(), 0.001f)
+
+            coordinator.setVideoSpeed(0.2f)
+            assertEquals(0.5f, coordinator.uiState.value.videoSpeed, 0.001f)
+
+            assertFalse(coordinator.uiState.value.isMirrored)
+            coordinator.toggleMirror()
+            assertTrue(coordinator.uiState.value.isMirrored)
+        } finally {
+            coordinator.release()
+        }
+    }
 }
