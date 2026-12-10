@@ -34,6 +34,7 @@ class FakeTtsProvider:
         language: str,
         output_path: Path,
         timeout_seconds: int,
+        speed: float = 1.0,
     ) -> Path:
         await asyncio.sleep(self.delay_seconds)
         if self.should_fail:
@@ -157,3 +158,29 @@ def test_rate_limit_enforced(tmp_path: Path):
         assert client.get("/api/v1/voices").status_code == 200
         assert client.get("/api/v1/voices").status_code == 200
         assert client.get("/api/v1/voices").status_code == 429
+
+
+def test_create_tts_validates_speed_bounds(tmp_path: Path):
+    app = create_app(settings=_make_settings(tmp_path), provider=FakeTtsProvider())
+    with TestClient(app) as client:
+        ok_resp = client.post(
+            "/api/v1/tts",
+            json={
+                "text": "Đọc nhanh hơn một chút.",
+                "voice_id": "BV421_vivn_streaming",
+                "language": "vi-VN",
+                "speed": 1.35,
+            },
+        )
+        assert ok_resp.status_code == 202
+
+        bad_resp = client.post(
+            "/api/v1/tts",
+            json={
+                "text": "Tốc độ không hợp lệ.",
+                "voice_id": "BV421_vivn_streaming",
+                "language": "vi-VN",
+                "speed": 3.5,
+            },
+        )
+        assert bad_resp.status_code == 422

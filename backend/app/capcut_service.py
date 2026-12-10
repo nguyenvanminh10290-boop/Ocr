@@ -27,6 +27,7 @@ class TtsSynthesisProvider(Protocol):
         language: str,
         output_path: Path,
         timeout_seconds: int,
+        speed: float = 1.0,
     ) -> Path:
         ...
 
@@ -129,6 +130,7 @@ class CapCutSdkProvider:
         language: str,
         output_path: Path,
         timeout_seconds: int,
+        speed: float = 1.0,
     ) -> Path:
         return await asyncio.wait_for(
             asyncio.to_thread(
@@ -137,6 +139,7 @@ class CapCutSdkProvider:
                 voice_id,
                 output_path,
                 timeout_seconds,
+                speed,
             ),
             timeout=timeout_seconds + 5,
         )
@@ -147,6 +150,7 @@ class CapCutSdkProvider:
         voice_id: str,
         output_path: Path,
         timeout_seconds: int,
+        speed: float = 1.0,
     ) -> Path:
         client = self._create_client()
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,6 +173,11 @@ class CapCutSdkProvider:
             kwargs["voice_type"] = resolved_voice
         if "timeout" in sig.parameters:
             kwargs["timeout"] = timeout_seconds
+        if abs(speed - 1.0) > 0.01:
+            for param_name in ("speed", "speech_rate", "rate"):
+                if param_name in sig.parameters:
+                    kwargs[param_name] = speed
+                    break
 
         result = client.generate_speech(text, **kwargs)
         downloaded = client.download_tts_audio(result, str(output_path))

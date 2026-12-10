@@ -18,7 +18,8 @@ data class VoicesResponseDto(
 data class TtsCreateRequestDto(
     val text: String,
     val voice_id: String,
-    val language: String
+    val language: String,
+    val speed: Float = 1.0f
 )
 
 @JsonClass(generateAdapter = true)
@@ -61,6 +62,27 @@ enum class TtsJobStatus(val wireValue: String, val displayLabel: String) {
     }
 }
 
+enum class DubbingSourceMode(val label: String) {
+    MANUAL_TEXT("Nhập văn bản"),
+    SUBTITLE_SRT("Theo file phụ đề (.SRT)")
+}
+
+sealed interface CueDubbingState {
+    data object Idle : CueDubbingState
+    data object Queued : CueDubbingState
+    data object Processing : CueDubbingState
+    data class Succeeded(val audioUrl: String) : CueDubbingState
+    data class Failed(val message: String) : CueDubbingState
+}
+
+data class DubbingCueItem(
+    val index: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+    val state: CueDubbingState = CueDubbingState.Idle
+)
+
 sealed interface VoicesLoadState {
     data object Loading : VoicesLoadState
     data class Loaded(val voices: List<VoiceOption>) : VoicesLoadState
@@ -82,6 +104,19 @@ sealed interface DubbingJobState {
         val audioUrl: String
     ) : DubbingJobState
 
+    data class BatchRunning(
+        val totalCues: Int,
+        val completedCues: Int,
+        val failedCues: Int,
+        val activeThreads: Int
+    ) : DubbingJobState
+
+    data class BatchCompleted(
+        val totalCues: Int,
+        val succeededUrls: List<String>,
+        val failedCues: Int
+    ) : DubbingJobState
+
     data class Error(
         val message: String,
         val canRetry: Boolean = true
@@ -95,5 +130,8 @@ data class AudioPlaybackUiState(
     val hasEnded: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val speed: Float = 1.0f,
+    val currentTrackIndex: Int = 0,
+    val trackCount: Int = 0,
     val playbackError: String? = null
 )

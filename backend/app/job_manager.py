@@ -24,6 +24,7 @@ class TtsJobRecord:
     job_id: str
     voice_id: str
     language: str
+    speed: float = 1.0
     status: JobStatusType = "queued"
     audio_path: Path | None = None
     error: str | None = None
@@ -49,13 +50,20 @@ class TtsJobManager:
         self._tasks: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
 
-    async def enqueue(self, text: str, voice_id: str, language: str) -> TtsJobRecord:
+    async def enqueue(
+        self,
+        text: str,
+        voice_id: str,
+        language: str,
+        speed: float = 1.0,
+    ) -> TtsJobRecord:
         await self.cleanup_expired_jobs()
         job_id = str(uuid.uuid4())
         record = TtsJobRecord(
             job_id=job_id,
             voice_id=voice_id,
             language=language,
+            speed=speed,
             status="queued",
         )
         async with self._lock:
@@ -86,6 +94,7 @@ class TtsJobManager:
                     language=record.language,
                     output_path=output_path,
                     timeout_seconds=self._generation_timeout_seconds,
+                    speed=record.speed,
                 )
                 async with self._lock:
                     record.audio_path = saved_path

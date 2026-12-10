@@ -119,6 +119,7 @@ def create_app(
             text=payload.text,
             voice_id=payload.voice_id,
             language=payload.language,
+            speed=payload.speed,
         )
         return TtsCreateResponse(job_id=record.job_id, status="queued")
 

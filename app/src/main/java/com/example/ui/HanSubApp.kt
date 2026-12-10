@@ -169,6 +169,13 @@ fun HanSubApp(
         }
     )
 
+    val pickSrtFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+        onResult = { uri ->
+            uri?.let { dubbingViewModel.loadSrtFromUri(it) }
+        }
+    )
+
     LaunchedEffect(uiState.snackbarMessage) {
         val msg = uiState.snackbarMessage
         if (msg != null) {
@@ -437,14 +444,28 @@ fun HanSubApp(
                     AppTab.DUBBING -> {
                         DubbingScreen(
                             uiState = dubbingUiState,
-                            hasStudioScript = uiState.cues.isNotEmpty(),
+                            studioCueCount = uiState.cues.size,
+                            onSelectSourceMode = dubbingViewModel::setSourceMode,
                             onImportStudioScript = {
                                 dubbingViewModel.importScript(viewModel.buildDubbingScript())
                             },
+                            onLoadSrtFromStudio = {
+                                dubbingViewModel.loadSrtFromStudio(uiState.cues)
+                            },
+                            onPickSrtFile = {
+                                pickSrtFileLauncher.launch(
+                                    arrayOf("application/x-subrip", "text/plain", "*/*")
+                                )
+                            },
                             onTextChange = dubbingViewModel::updateText,
+                            onSpeechSpeedChange = dubbingViewModel::setSpeechSpeed,
+                            onConcurrencyChange = dubbingViewModel::setConcurrencyThreads,
                             onSelectVoice = dubbingViewModel::selectVoice,
                             onRefreshVoices = dubbingViewModel::refreshVoices,
                             onGenerateClick = dubbingViewModel::generateDubbing,
+                            onRetryFailedSrtClick = dubbingViewModel::retryFailedSrtCues,
+                            onRetrySingleCueClick = dubbingViewModel::retrySingleSrtCue,
+                            onPlayCueAtPosition = dubbingViewModel::playCueAtPosition,
                             onCancelClick = dubbingViewModel::cancelGeneration,
                             onTogglePlayPause = dubbingViewModel::togglePlayPause,
                             onSeekAudio = dubbingViewModel::seekAudio,

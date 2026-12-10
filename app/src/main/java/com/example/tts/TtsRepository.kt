@@ -2,6 +2,7 @@ package com.example.tts
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import com.example.BuildConfig
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -17,9 +18,28 @@ import javax.net.ssl.SSLException
 
 interface TtsRepository {
     suspend fun fetchVoices(language: String): Result<List<VoiceOption>>
-    suspend fun createTtsJob(text: String, voiceId: String, language: String): Result<TtsCreateResponseDto>
+    suspend fun createTtsJob(
+        text: String,
+        voiceId: String,
+        language: String,
+        speed: Float = 1.0f
+    ): Result<TtsCreateResponseDto>
+
     suspend fun getTtsJobStatus(jobId: String): Result<TtsJobStatusResponseDto>
     suspend fun saveAudioToUri(context: Context, audioUrl: String, destinationUri: Uri): Result<Long>
+    suspend fun saveAudioPlaylistToUri(
+        context: Context,
+        audioUrls: List<String>,
+        destinationUri: Uri
+    ): Result<Long> {
+        val first = audioUrls.firstOrNull()
+            ?: return Result.failure(IllegalArgumentException("Danh sách audio trống."))
+        return saveAudioToUri(context, first, destinationUri)
+    }
+
+    suspend fun readSrtFileFromUri(context: Context, sourceUri: Uri): Result<Pair<String, String>> {
+        return Result.failure(UnsupportedOperationException("Không hỗ trợ đọc tệp SRT."))
+    }
 }
 
 class BackendTtsRepository(
@@ -68,7 +88,8 @@ class BackendTtsRepository(
     override suspend fun createTtsJob(
         text: String,
         voiceId: String,
-        language: String
+        language: String,
+        speed: Float
     ): Result<TtsCreateResponseDto> = withContext(ioDispatcher) {
         val api = resolveApi().getOrElse { return@withContext Result.failure(it) }
         runNetworkCall {
@@ -76,7 +97,8 @@ class BackendTtsRepository(
                 TtsCreateRequestDto(
                     text = text.trim(),
                     voice_id = voiceId.trim(),
-                    language = language.trim()
+                    language = language.trim(),
+                    speed = speed.coerceIn(0.5f, 2.0f)
                 )
             )
             if (!response.isSuccessful) {
@@ -105,38 +127,80 @@ class BackendTtsRepository(
         context: Context,
         audioUrl: String,
         destinationUri: Uri
+    ): Result<Long> = saveAudioPlaylistToUri(context, listOf(audioUrl), destinationUri)
+
+    override suspend fun saveAudioPlaylistToUri(
+        context: Context,
+        audioUrls: List<String>,
+        destinationUri: Uri
     ): Result<Long> = withContext(ioDispatcher) {
-        if (!BackendUrlValidator.isValidAudioHttpsUrl(audioUrl)) {
-            return@withContext Result.failure(
-                IllegalArgumentException("Liên kết audio không hợp lệ hoặc không sử dụng HTTPS.")
-            )
+        if (audioUrls.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Chưa có audio nào để lưu."))
         }
-        runNetworkCall {
-            val request = Request.Builder().url(audioUrl).get().build()
-            okHttpClient.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw TtsHttpException(resp.code, "Không thể tải tệp âm thanh (HTTP ${resp.code}).")
-                }
-                val body = resp.body ?: throw IOException("Nội dung tệp âm thanh rỗng.")
-                var totalBytes = 0L
-                context.contentResolver.openOutputStream(destinationUri, "w")?.use { output ->
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            totalBytes += read
-                        }
-                        output.flush()
-                    }
-                } ?: throw IOException("Không thể mở tệp đích để lưu audio.")
-                if (totalBytes <= 0L) {
-                    throw IOException("Tệp âm thanh tải về có dung lượng 0 byte.")
-                }
-                totalBytes
+        for (url in audioUrls) {
+            if (!BackendUrlValidator.isValidAudioHttpsUrl(url)) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("Liên kết audio không hợp lệ hoặc không sử dụng HTTPS.")
+                )
             }
         }
+        runNetworkCall {
+            val chunks = ArrayList<ByteArray>(audioUrls.size)
+            for (url in audioUrls) {
+                val request = Request.Builder().url(url).get().build()
+                okHttpClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw TtsHttpException(resp.code, "Không thể tải tệp âm thanh (HTTP ${resp.code}).")
+                    }
+                    val bytes = resp.body?.bytes() ?: ByteArray(0)
+                    if (bytes.isEmpty()) {
+                        throw IOException("Một đoạn âm thanh tải về bị rỗng.")
+                    }
+                    chunks.add(bytes)
+                }
+            }
+            val combined = Mp3Concatenator.combineStreams(chunks)
+            if (combined.isEmpty()) {
+                throw IOException("Dữ liệu tệp âm thanh sau khi ghép bị rỗng.")
+            }
+            context.contentResolver.openOutputStream(destinationUri, "w")?.use { output ->
+                output.write(combined)
+                output.flush()
+            } ?: throw IOException("Không thể mở tệp đích để lưu audio.")
+            combined.size.toLong()
+        }
+    }
+
+    override suspend fun readSrtFileFromUri(
+        context: Context,
+        sourceUri: Uri
+    ): Result<Pair<String, String>> = withContext(ioDispatcher) {
+        runCatching {
+            val name = resolveDisplayName(context, sourceUri)
+            val content = context.contentResolver.openInputStream(sourceUri)?.use { input ->
+                input.bufferedReader(Charsets.UTF_8).readText()
+            } ?: throw IOException("Không thể mở tệp phụ đề đã chọn.")
+            if (content.isBlank()) {
+                throw IOException("Tệp phụ đề được chọn đang trống.")
+            }
+            name to content
+        }
+    }
+
+    private fun resolveDisplayName(context: Context, uri: Uri): String {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            val name = cursor.getString(idx)
+                            if (!name.isNullOrBlank()) return name
+                        }
+                    }
+                }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "phu_de_da_dich.srt"
     }
 
     private inline fun <T> runNetworkCall(block: () -> T): Result<T> {

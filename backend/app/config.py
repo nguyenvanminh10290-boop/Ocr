@@ -24,9 +24,9 @@ class Settings(BaseSettings):
     capcut_timeout_seconds: int = 60
     tts_generation_timeout_seconds: int = 120
     max_text_length: int = 2000
-    max_concurrent_jobs: int = 4
+    max_concurrent_jobs: int = 5
     job_ttl_seconds: int = 3600
-    rate_limit_requests: int = 30
+    rate_limit_requests: int = 240
     rate_limit_window_seconds: int = 60
 
 

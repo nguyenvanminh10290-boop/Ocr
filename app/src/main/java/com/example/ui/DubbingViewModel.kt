@@ -5,11 +5,16 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.model.SubtitleCue
 import com.example.tts.AudioPlaybackUiState
 import com.example.tts.BackendTtsRepository
 import com.example.tts.BackendUrlValidator
+import com.example.tts.CueDubbingState
+import com.example.tts.DubbingCueItem
 import com.example.tts.DubbingJobState
+import com.example.tts.DubbingSourceMode
 import com.example.tts.Media3TtsAudioPlayer
+import com.example.tts.SrtDubbingParser
 import com.example.tts.TtsAudioPlayer
 import com.example.tts.TtsJobStatus
 import com.example.tts.TtsRepository
@@ -18,12 +23,18 @@ import com.example.tts.VoicesLoadState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 data class TtsPollingConfig(
@@ -35,9 +46,14 @@ data class TtsPollingConfig(
 )
 
 data class DubbingUiState(
+    val sourceMode: DubbingSourceMode = DubbingSourceMode.MANUAL_TEXT,
     val text: String = "",
     val maxCharacters: Int = 2000,
     val language: String = "vi-VN",
+    val speechSpeed: Float = 1.0f,
+    val concurrencyThreads: Int = 2,
+    val srtSourceLabel: String = "",
+    val srtCues: List<DubbingCueItem> = emptyList(),
     val voicesState: VoicesLoadState = VoicesLoadState.Loading,
     val selectedVoiceId: String? = null,
     val textValidationError: String? = null,
@@ -52,7 +68,28 @@ data class DubbingUiState(
             ?.firstOrNull { it.id == selectedVoiceId }
 
     val isBusy: Boolean
-        get() = jobState is DubbingJobState.Submitting || jobState is DubbingJobState.Polling
+        get() = jobState is DubbingJobState.Submitting ||
+            jobState is DubbingJobState.Polling ||
+            jobState is DubbingJobState.BatchRunning
+
+    val succeededSrtUrls: List<String>
+        get() = srtCues.mapNotNull { (it.state as? CueDubbingState.Succeeded)?.audioUrl }
+
+    val activeDownloadableUrls: List<String>
+        get() = when (sourceMode) {
+            DubbingSourceMode.MANUAL_TEXT -> {
+                listOfNotNull((jobState as? DubbingJobState.Succeeded)?.audioUrl)
+            }
+            DubbingSourceMode.SUBTITLE_SRT -> succeededSrtUrls
+        }
+
+    val failedSrtCount: Int
+        get() = srtCues.count { it.state is CueDubbingState.Failed }
+}
+
+private sealed interface SingleSynthesisOutcome {
+    data class Success(val jobId: String, val audioUrl: String) : SingleSynthesisOutcome
+    data class Failure(val message: String) : SingleSynthesisOutcome
 }
 
 class DubbingCoordinator(
@@ -75,6 +112,28 @@ class DubbingCoordinator(
                 _uiState.update { it.copy(playbackState = playback) }
             }
         }
+    }
+
+    fun setSourceMode(mode: DubbingSourceMode) {
+        if (_uiState.value.isBusy) return
+        _uiState.update {
+            it.copy(
+                sourceMode = mode,
+                textValidationError = null
+            )
+        }
+    }
+
+    fun setSpeechSpeed(speed: Float) {
+        val snapped = ((speed.coerceIn(0.75f, 1.6f) * 20f).roundToInt() / 20f)
+        _uiState.update { it.copy(speechSpeed = snapped) }
+        audioPlayer.setPlaybackSpeed(snapped)
+    }
+
+    fun setConcurrencyThreads(threads: Int) {
+        if (_uiState.value.isBusy) return
+        val safe = threads.coerceIn(1, 5)
+        _uiState.update { it.copy(concurrencyThreads = safe) }
     }
 
     fun updateText(newText: String) {
@@ -102,6 +161,7 @@ class DubbingCoordinator(
         val value = if (truncated) cleaned.take(maxLen) else cleaned
         _uiState.update {
             it.copy(
+                sourceMode = DubbingSourceMode.MANUAL_TEXT,
                 text = value,
                 textValidationError = null,
                 snackbarMessage = if (truncated) {
@@ -110,6 +170,64 @@ class DubbingCoordinator(
                     "Đã nạp lời phụ đề từ Studio sang Lồng tiếng AI."
                 }
             )
+        }
+    }
+
+    fun loadSrtFromStudio(cues: List<SubtitleCue>) {
+        if (_uiState.value.isBusy) return
+        val items = SrtDubbingParser.fromStudioCues(cues)
+        if (items.isEmpty()) {
+            _uiState.update {
+                it.copy(snackbarMessage = "Tab Trích xuất chưa có phụ đề hợp lệ để tạo giọng đọc.")
+            }
+            return
+        }
+        audioPlayer.stop()
+        _uiState.update {
+            it.copy(
+                sourceMode = DubbingSourceMode.SUBTITLE_SRT,
+                srtSourceLabel = "Phụ đề từ tab Trích xuất (${items.size} câu)",
+                srtCues = items,
+                textValidationError = null,
+                jobState = DubbingJobState.Idle,
+                snackbarMessage = "Đã nạp ${items.size} câu phụ đề vào hàng đợi Lồng tiếng SRT."
+            )
+        }
+    }
+
+    fun loadSrtFromUri(context: Context, uri: Uri) {
+        if (_uiState.value.isBusy) return
+        scope.launch {
+            repository.readSrtFileFromUri(context, uri)
+                .onSuccess { (fileName, content) ->
+                    val parsed = SrtDubbingParser.parseSrt(content)
+                    if (parsed.isEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                snackbarMessage = "Không tìm thấy câu phụ đề hợp lệ trong tệp '$fileName'."
+                            )
+                        }
+                        return@onSuccess
+                    }
+                    audioPlayer.stop()
+                    _uiState.update {
+                        it.copy(
+                            sourceMode = DubbingSourceMode.SUBTITLE_SRT,
+                            srtSourceLabel = "$fileName (${parsed.size} câu)",
+                            srtCues = parsed,
+                            textValidationError = null,
+                            jobState = DubbingJobState.Idle,
+                            snackbarMessage = "Đã đọc ${parsed.size} câu phụ đề từ $fileName!"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            snackbarMessage = err.message ?: "Không thể đọc tệp phụ đề .SRT."
+                        )
+                    }
+                }
         }
     }
 
@@ -152,6 +270,64 @@ class DubbingCoordinator(
 
     fun generateDubbing() {
         val state = _uiState.value
+        when (state.sourceMode) {
+            DubbingSourceMode.MANUAL_TEXT -> generateSingleTextDubbing(state)
+            DubbingSourceMode.SUBTITLE_SRT -> generateSrtBatch(retryFailedOnly = false)
+        }
+    }
+
+    fun retryFailedSrtCues() {
+        if (_uiState.value.isBusy) return
+        generateSrtBatch(retryFailedOnly = true)
+    }
+
+    fun retrySingleSrtCue(cuePosition: Int) {
+        val state = _uiState.value
+        if (state.isBusy) return
+        val voice = state.selectedVoice ?: return
+        val targetCue = state.srtCues.getOrNull(cuePosition) ?: return
+
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            updateCueState(cuePosition, CueDubbingState.Queued)
+            _uiState.update {
+                it.copy(
+                    jobState = DubbingJobState.BatchRunning(
+                        totalCues = 1,
+                        completedCues = 0,
+                        failedCues = 0,
+                        activeThreads = 1
+                    )
+                )
+            }
+            val outcome = synthesizeAndPollSingle(
+                text = targetCue.text,
+                voiceId = voice.id,
+                language = state.language,
+                speed = state.speechSpeed,
+                onStatusPoll = { status, _, _ ->
+                    val cueState = if (status == TtsJobStatus.PROCESSING) {
+                        CueDubbingState.Processing
+                    } else {
+                        CueDubbingState.Queued
+                    }
+                    updateCueState(cuePosition, cueState)
+                }
+            )
+            when (outcome) {
+                is SingleSynthesisOutcome.Success -> {
+                    updateCueState(cuePosition, CueDubbingState.Succeeded(outcome.audioUrl))
+                    finalizeBatchStateAndLoadPlayer(autoPlay = false)
+                }
+                is SingleSynthesisOutcome.Failure -> {
+                    updateCueState(cuePosition, CueDubbingState.Failed(outcome.message))
+                    finalizeBatchStateAndLoadPlayer(autoPlay = false)
+                }
+            }
+        }
+    }
+
+    private fun generateSingleTextDubbing(state: DubbingUiState) {
         val trimmedText = state.text.trim()
         if (trimmedText.isEmpty()) {
             _uiState.update {
@@ -183,154 +359,350 @@ class DubbingCoordinator(
                 )
             }
 
-            val created = repository.createTtsJob(
+            val outcome = synthesizeAndPollSingle(
                 text = trimmedText,
                 voiceId = voice.id,
-                language = state.language
-            ).getOrElse { err ->
-                _uiState.update {
-                    it.copy(
-                        jobState = DubbingJobState.Error(
-                            message = err.message ?: "Không thể gửi yêu cầu tạo lồng tiếng tới máy chủ.",
-                            canRetry = true
+                language = state.language,
+                speed = state.speechSpeed,
+                onCreated = { jobId, initialStatus ->
+                    _uiState.update {
+                        it.copy(
+                            jobState = DubbingJobState.Polling(
+                                jobId = jobId,
+                                status = initialStatus,
+                                attempt = 0,
+                                elapsedMs = 0L
+                            )
                         )
-                    )
+                    }
+                },
+                onStatusPoll = { status, attempt, elapsedMs ->
+                    _uiState.update { current ->
+                        val prevJobId = (current.jobState as? DubbingJobState.Polling)?.jobId.orEmpty()
+                        current.copy(
+                            jobState = DubbingJobState.Polling(
+                                jobId = prevJobId,
+                                status = status,
+                                attempt = attempt,
+                                elapsedMs = elapsedMs
+                            )
+                        )
+                    }
                 }
-                return@launch
+            )
+
+            when (outcome) {
+                is SingleSynthesisOutcome.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            jobState = DubbingJobState.Succeeded(
+                                jobId = outcome.jobId,
+                                audioUrl = outcome.audioUrl
+                            ),
+                            snackbarMessage = "Đã tạo xong giọng đọc AI!"
+                        )
+                    }
+                    audioPlayer.loadAndPlay(outcome.audioUrl, _uiState.value.speechSpeed)
+                }
+
+                is SingleSynthesisOutcome.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            jobState = DubbingJobState.Error(
+                                message = outcome.message,
+                                canRetry = true
+                            )
+                        )
+                    }
+                }
             }
+        }
+    }
 
-            val jobId = created.job_id
-            val initialStatus = TtsJobStatus.fromWire(created.status) ?: TtsJobStatus.QUEUED
-            val startedAtMs = clockMs()
-            var nextDelayMs = pollingConfig.initialDelayMs
-            var attempt = 0
-
+    private fun generateSrtBatch(retryFailedOnly: Boolean) {
+        val state = _uiState.value
+        if (state.srtCues.isEmpty()) {
             _uiState.update {
                 it.copy(
-                    jobState = DubbingJobState.Polling(
-                        jobId = jobId,
-                        status = initialStatus,
-                        attempt = 0,
-                        elapsedMs = 0L
+                    jobState = DubbingJobState.Error(
+                        message = "Chưa có phụ đề nào. Hãy chọn tệp .SRT hoặc nạp từ tab Trích xuất.",
+                        canRetry = false
                     )
                 )
             }
+            return
+        }
+        val voice = state.selectedVoice
+        if (voice == null) {
+            _uiState.update {
+                it.copy(
+                    jobState = DubbingJobState.Error(
+                        message = "Chưa chọn giọng đọc hợp lệ. Hãy tải lại danh sách giọng và chọn một giọng đọc.",
+                        canRetry = true
+                    )
+                )
+            }
+            return
+        }
 
-            try {
-                while (attempt < pollingConfig.maxAttempts) {
-                    val elapsedBeforeWait = (clockMs() - startedAtMs).coerceAtLeast(0L)
-                    if (elapsedBeforeWait >= pollingConfig.maxTotalWaitMs) {
-                        _uiState.update {
-                            it.copy(
-                                jobState = DubbingJobState.Error(
-                                    message = "Quá thời gian chờ hoàn tất tác vụ lồng tiếng trên máy chủ. Vui lòng thử lại.",
-                                    canRetry = true
-                                )
+        val targetPositions = if (retryFailedOnly) {
+            state.srtCues.mapIndexedNotNull { idx, cue ->
+                if (cue.state is CueDubbingState.Failed || cue.state is CueDubbingState.Idle) idx else null
+            }
+        } else {
+            state.srtCues.indices.toList()
+        }
+
+        if (targetPositions.isEmpty()) {
+            finalizeBatchStateAndLoadPlayer(autoPlay = true)
+            return
+        }
+
+        activeJob?.cancel()
+        audioPlayer.stop()
+
+        val initialCues = if (retryFailedOnly) {
+            state.srtCues.mapIndexed { idx, cue ->
+                if (idx in targetPositions) cue.copy(state = CueDubbingState.Queued) else cue
+            }
+        } else {
+            state.srtCues.map { it.copy(state = CueDubbingState.Queued) }
+        }
+
+        val threads = state.concurrencyThreads.coerceIn(1, 5)
+        val totalToProcess = targetPositions.size
+
+        _uiState.update {
+            it.copy(
+                textValidationError = null,
+                srtCues = initialCues,
+                jobState = DubbingJobState.BatchRunning(
+                    totalCues = totalToProcess,
+                    completedCues = 0,
+                    failedCues = 0,
+                    activeThreads = threads
+                )
+            )
+        }
+
+        activeJob = scope.launch {
+            val semaphore = Semaphore(permits = threads)
+            val progressLock = Any()
+            var finishedCount = 0
+            var failedCount = 0
+
+            coroutineScope {
+                targetPositions.map { pos ->
+                    async {
+                        semaphore.withPermit {
+                            val cueText = _uiState.value.srtCues.getOrNull(pos)?.text.orEmpty()
+                            val outcome = synthesizeAndPollSingle(
+                                text = cueText,
+                                voiceId = voice.id,
+                                language = _uiState.value.language,
+                                speed = _uiState.value.speechSpeed,
+                                onStatusPoll = { status, _, _ ->
+                                    val nextCueState = if (status == TtsJobStatus.PROCESSING) {
+                                        CueDubbingState.Processing
+                                    } else {
+                                        CueDubbingState.Queued
+                                    }
+                                    updateCueState(pos, nextCueState)
+                                }
                             )
-                        }
-                        return@launch
-                    }
-
-                    delay(nextDelayMs)
-                    attempt++
-                    nextDelayMs = (nextDelayMs * pollingConfig.backoffMultiplier)
-                        .roundToLong()
-                        .coerceAtMost(pollingConfig.maxDelayMs)
-
-                    val statusDto = repository.getTtsJobStatus(jobId).getOrElse { err ->
-                        _uiState.update {
-                            it.copy(
-                                jobState = DubbingJobState.Error(
-                                    message = err.message ?: "Mất kết nối khi theo dõi trạng thái lồng tiếng.",
-                                    canRetry = true
-                                )
-                            )
-                        }
-                        return@launch
-                    }
-
-                    val elapsedNow = (clockMs() - startedAtMs).coerceAtLeast(0L)
-                    when (val parsedStatus = TtsJobStatus.fromWire(statusDto.status)) {
-                        TtsJobStatus.QUEUED, TtsJobStatus.PROCESSING -> {
-                            _uiState.update {
-                                it.copy(
-                                    jobState = DubbingJobState.Polling(
-                                        jobId = jobId,
-                                        status = parsedStatus,
-                                        attempt = attempt,
-                                        elapsedMs = elapsedNow
-                                    )
-                                )
+                            when (outcome) {
+                                is SingleSynthesisOutcome.Success -> {
+                                    updateCueState(pos, CueDubbingState.Succeeded(outcome.audioUrl))
+                                }
+                                is SingleSynthesisOutcome.Failure -> {
+                                    updateCueState(pos, CueDubbingState.Failed(outcome.message))
+                                }
                             }
-                        }
-
-                        TtsJobStatus.SUCCEEDED -> {
-                            val audioUrl = statusDto.audio_url?.trim().orEmpty()
-                            if (!BackendUrlValidator.isValidAudioHttpsUrl(audioUrl)) {
-                                _uiState.update {
-                                    it.copy(
-                                        jobState = DubbingJobState.Error(
-                                            message = "Máy chủ báo hoàn tất nhưng không trả về URL âm thanh HTTPS hợp lệ.",
-                                            canRetry = true
+                            synchronized(progressLock) {
+                                finishedCount++
+                                if (outcome is SingleSynthesisOutcome.Failure) {
+                                    failedCount++
+                                }
+                                val doneSnapshot = finishedCount
+                                val failSnapshot = failedCount
+                                _uiState.update { current ->
+                                    current.copy(
+                                        jobState = DubbingJobState.BatchRunning(
+                                            totalCues = totalToProcess,
+                                            completedCues = doneSnapshot,
+                                            failedCues = failSnapshot,
+                                            activeThreads = threads
                                         )
                                     )
                                 }
-                                return@launch
                             }
-                            _uiState.update {
-                                it.copy(
-                                    jobState = DubbingJobState.Succeeded(
-                                        jobId = jobId,
-                                        audioUrl = audioUrl
-                                    ),
-                                    snackbarMessage = "Đã tạo xong giọng đọc AI!"
-                                )
-                            }
-                            audioPlayer.loadAndPlay(audioUrl)
-                            return@launch
-                        }
-
-                        TtsJobStatus.FAILED -> {
-                            val safeError = statusDto.error
-                                ?.trim()
-                                ?.takeIf { it.isNotEmpty() }
-                                ?: "Tác vụ tạo lồng tiếng thất bại trên máy chủ."
-                            _uiState.update {
-                                it.copy(
-                                    jobState = DubbingJobState.Error(
-                                        message = safeError,
-                                        canRetry = true
-                                    )
-                                )
-                            }
-                            return@launch
-                        }
-
-                        null -> {
-                            _uiState.update {
-                                it.copy(
-                                    jobState = DubbingJobState.Error(
-                                        message = "Máy chủ trả về trạng thái không hợp lệ: '${statusDto.status}'.",
-                                        canRetry = true
-                                    )
-                                )
-                            }
-                            return@launch
                         }
                     }
-                }
+                }.awaitAll()
+            }
 
-                _uiState.update {
-                    it.copy(
-                        jobState = DubbingJobState.Error(
-                            message = "Đã vượt quá số lần kiểm tra trạng thái (${pollingConfig.maxAttempts} lần). Vui lòng thử lại.",
-                            canRetry = true
-                        )
+            finalizeBatchStateAndLoadPlayer(autoPlay = true)
+        }
+    }
+
+    private fun finalizeBatchStateAndLoadPlayer(autoPlay: Boolean) {
+        val currentState = _uiState.value
+        val cues = currentState.srtCues
+        val succeededUrls = cues.mapNotNull { (it.state as? CueDubbingState.Succeeded)?.audioUrl }
+        val failedCount = cues.count { it.state is CueDubbingState.Failed }
+
+        if (succeededUrls.isEmpty()) {
+            val firstError = cues.firstNotNullOfOrNull { (it.state as? CueDubbingState.Failed)?.message }
+                ?: "Không thể tạo audio cho phụ đề đã chọn."
+            _uiState.update {
+                it.copy(
+                    jobState = DubbingJobState.Error(
+                        message = firstError,
+                        canRetry = true
+                    )
+                )
+            }
+            return
+        }
+
+        val summaryMessage = if (failedCount == 0) {
+            "Đã tạo xong giọng đọc cho toàn bộ ${succeededUrls.size} câu phụ đề!"
+        } else {
+            "Hoàn tất ${succeededUrls.size}/${cues.size} câu ($failedCount câu lỗi, bạn có thể bấm Thử lại câu lỗi)."
+        }
+
+        _uiState.update {
+            it.copy(
+                jobState = DubbingJobState.BatchCompleted(
+                    totalCues = cues.size,
+                    succeededUrls = succeededUrls,
+                    failedCues = failedCount
+                ),
+                snackbarMessage = summaryMessage
+            )
+        }
+        if (autoPlay) {
+            audioPlayer.loadPlaylistAndPlay(succeededUrls, _uiState.value.speechSpeed)
+        }
+    }
+
+    private fun updateCueState(position: Int, newState: CueDubbingState) {
+        _uiState.update { current ->
+            if (position !in current.srtCues.indices) return@update current
+            val mutable = current.srtCues.toMutableList()
+            mutable[position] = mutable[position].copy(state = newState)
+            current.copy(srtCues = mutable)
+        }
+    }
+
+    private suspend fun synthesizeAndPollSingle(
+        text: String,
+        voiceId: String,
+        language: String,
+        speed: Float,
+        onCreated: (jobId: String, initialStatus: TtsJobStatus) -> Unit = { _, _ -> },
+        onStatusPoll: (status: TtsJobStatus, attempt: Int, elapsedMs: Long) -> Unit = { _, _, _ -> }
+    ): SingleSynthesisOutcome {
+        val created = repository.createTtsJob(
+            text = text,
+            voiceId = voiceId,
+            language = language,
+            speed = speed
+        ).getOrElse { err ->
+            return SingleSynthesisOutcome.Failure(
+                err.message ?: "Không thể gửi yêu cầu tạo lồng tiếng tới máy chủ."
+            )
+        }
+
+        val jobId = created.job_id
+        val initialStatus = TtsJobStatus.fromWire(created.status) ?: TtsJobStatus.QUEUED
+        onCreated(jobId, initialStatus)
+
+        val startedAtMs = clockMs()
+        var nextDelayMs = pollingConfig.initialDelayMs
+        var attempt = 0
+
+        try {
+            while (attempt < pollingConfig.maxAttempts) {
+                val elapsedBeforeWait = (clockMs() - startedAtMs).coerceAtLeast(0L)
+                if (elapsedBeforeWait >= pollingConfig.maxTotalWaitMs) {
+                    return SingleSynthesisOutcome.Failure(
+                        "Quá thời gian chờ hoàn tất tác vụ lồng tiếng trên máy chủ. Vui lòng thử lại."
                     )
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
+
+                delay(nextDelayMs)
+                attempt++
+                nextDelayMs = (nextDelayMs * pollingConfig.backoffMultiplier)
+                    .roundToLong()
+                    .coerceAtMost(pollingConfig.maxDelayMs)
+
+                val statusDto = repository.getTtsJobStatus(jobId).getOrElse { err ->
+                    return SingleSynthesisOutcome.Failure(
+                        err.message ?: "Mất kết nối khi theo dõi trạng thái lồng tiếng."
+                    )
+                }
+
+                val elapsedNow = (clockMs() - startedAtMs).coerceAtLeast(0L)
+                when (val parsedStatus = TtsJobStatus.fromWire(statusDto.status)) {
+                    TtsJobStatus.QUEUED, TtsJobStatus.PROCESSING -> {
+                        onStatusPoll(parsedStatus, attempt, elapsedNow)
+                    }
+
+                    TtsJobStatus.SUCCEEDED -> {
+                        val audioUrl = statusDto.audio_url?.trim().orEmpty()
+                        if (!BackendUrlValidator.isValidAudioHttpsUrl(audioUrl)) {
+                            return SingleSynthesisOutcome.Failure(
+                                "Máy chủ báo hoàn tất nhưng không trả về URL âm thanh HTTPS hợp lệ."
+                            )
+                        }
+                        return SingleSynthesisOutcome.Success(jobId = jobId, audioUrl = audioUrl)
+                    }
+
+                    TtsJobStatus.FAILED -> {
+                        val safeError = statusDto.error
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: "Tác vụ tạo lồng tiếng thất bại trên máy chủ."
+                        return SingleSynthesisOutcome.Failure(safeError)
+                    }
+
+                    null -> {
+                        return SingleSynthesisOutcome.Failure(
+                            "Máy chủ trả về trạng thái không hợp lệ: '${statusDto.status}'."
+                        )
+                    }
+                }
             }
+
+            return SingleSynthesisOutcome.Failure(
+                "Đã vượt quá số lần kiểm tra trạng thái (${pollingConfig.maxAttempts} lần). Vui lòng thử lại."
+            )
+        } catch (cancel: CancellationException) {
+            throw cancel
+        }
+    }
+
+    fun playCueAtPosition(cuePosition: Int) {
+        val cues = _uiState.value.srtCues
+        if (cuePosition !in cues.indices) return
+        val targetCue = cues[cuePosition]
+        if (targetCue.state !is CueDubbingState.Succeeded) return
+
+        val succeededUrls = cues.mapNotNull { (it.state as? CueDubbingState.Succeeded)?.audioUrl }
+        val trackOffset = cues.take(cuePosition).count { it.state is CueDubbingState.Succeeded }
+
+        val playback = _uiState.value.playbackState
+        if (!playback.isLoaded || playback.trackCount != succeededUrls.size) {
+            audioPlayer.loadPlaylistAndPlay(succeededUrls, _uiState.value.speechSpeed)
+        }
+        audioPlayer.jumpToTrack(trackOffset)
+    }
+
+    fun playAllSucceededSrtCues() {
+        val urls = _uiState.value.succeededSrtUrls
+        if (urls.isNotEmpty()) {
+            audioPlayer.loadPlaylistAndPlay(urls, _uiState.value.speechSpeed)
         }
     }
 
@@ -338,14 +710,19 @@ class DubbingCoordinator(
         activeJob?.cancel()
         activeJob = null
         _uiState.update { state ->
-            if (state.isBusy) {
-                state.copy(
-                    jobState = DubbingJobState.Idle,
-                    snackbarMessage = "Đã hủy yêu cầu tạo lồng tiếng."
-                )
-            } else {
-                state
+            if (!state.isBusy) return@update state
+            val resetCues = state.srtCues.map { cue ->
+                if (cue.state is CueDubbingState.Queued || cue.state is CueDubbingState.Processing) {
+                    cue.copy(state = CueDubbingState.Idle)
+                } else {
+                    cue
+                }
             }
+            state.copy(
+                srtCues = resetCues,
+                jobState = DubbingJobState.Idle,
+                snackbarMessage = "Đã hủy yêu cầu tạo lồng tiếng."
+            )
         }
     }
 
@@ -356,18 +733,23 @@ class DubbingCoordinator(
     fun replayAudio() = audioPlayer.replay()
 
     fun saveAudioToUri(context: Context, destinationUri: Uri) {
-        val succeeded = _uiState.value.jobState as? DubbingJobState.Succeeded ?: return
-        if (_uiState.value.isSavingAudio) return
+        val urls = _uiState.value.activeDownloadableUrls
+        if (urls.isEmpty() || _uiState.value.isSavingAudio) return
 
         scope.launch {
             _uiState.update { it.copy(isSavingAudio = true) }
-            repository.saveAudioToUri(context, succeeded.audioUrl, destinationUri)
+            repository.saveAudioPlaylistToUri(context, urls, destinationUri)
                 .onSuccess { bytes ->
                     val kb = (bytes / 1024L).coerceAtLeast(1L)
+                    val msg = if (urls.size > 1) {
+                        "Đã ghép và lưu ${urls.size} đoạn audio phụ đề ($kb KB)!"
+                    } else {
+                        "Đã lưu tệp âm thanh lồng tiếng ($kb KB)!"
+                    }
                     _uiState.update {
                         it.copy(
                             isSavingAudio = false,
-                            snackbarMessage = "Đã lưu tệp âm thanh lồng tiếng ($kb KB)!"
+                            snackbarMessage = msg
                         )
                     }
                 }
@@ -383,11 +765,17 @@ class DubbingCoordinator(
     }
 
     fun suggestedAudioFileName(): String {
-        val jobIdPrefix = (_uiState.value.jobState as? DubbingJobState.Succeeded)
-            ?.jobId
-            ?.take(8)
-            ?: "ai"
-        return "hansub_dubbing_${jobIdPrefix}.mp3"
+        val state = _uiState.value
+        return when (state.sourceMode) {
+            DubbingSourceMode.SUBTITLE_SRT -> "hansub_srt_dubbing_${state.srtCues.size}cau.mp3"
+            DubbingSourceMode.MANUAL_TEXT -> {
+                val jobIdPrefix = (state.jobState as? DubbingJobState.Succeeded)
+                    ?.jobId
+                    ?.take(8)
+                    ?: "ai"
+                "hansub_dubbing_${jobIdPrefix}.mp3"
+            }
+        }
     }
 
     fun consumeSnackbar() {
@@ -417,15 +805,31 @@ class DubbingViewModel(application: Application) : AndroidViewModel(application)
         coordinator.loadVoices()
     }
 
+    fun setSourceMode(mode: DubbingSourceMode) = coordinator.setSourceMode(mode)
+
+    fun setSpeechSpeed(speed: Float) = coordinator.setSpeechSpeed(speed)
+
+    fun setConcurrencyThreads(threads: Int) = coordinator.setConcurrencyThreads(threads)
+
     fun updateText(newText: String) = coordinator.updateText(newText)
 
     fun importScript(scriptText: String) = coordinator.importScript(scriptText)
+
+    fun loadSrtFromStudio(cues: List<SubtitleCue>) = coordinator.loadSrtFromStudio(cues)
+
+    fun loadSrtFromUri(uri: Uri) = coordinator.loadSrtFromUri(appContext, uri)
 
     fun selectVoice(voiceId: String) = coordinator.selectVoice(voiceId)
 
     fun refreshVoices() = coordinator.loadVoices(forceRefresh = true)
 
     fun generateDubbing() = coordinator.generateDubbing()
+
+    fun retryFailedSrtCues() = coordinator.retryFailedSrtCues()
+
+    fun retrySingleSrtCue(cuePosition: Int) = coordinator.retrySingleSrtCue(cuePosition)
+
+    fun playCueAtPosition(cuePosition: Int) = coordinator.playCueAtPosition(cuePosition)
 
     fun cancelGeneration() = coordinator.cancelGeneration()
 

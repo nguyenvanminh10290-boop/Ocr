@@ -19,6 +19,7 @@ class TtsCreateRequest(BaseModel):
     text: str = Field(..., description="Text to synthesize into speech")
     voice_id: str = Field(..., min_length=1, max_length=128)
     language: str = Field(default="vi-VN", min_length=2, max_length=32)
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
 
     @field_validator("text")
     @classmethod

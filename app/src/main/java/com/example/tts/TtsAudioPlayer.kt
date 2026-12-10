@@ -3,6 +3,7 @@ package com.example.tts
 import android.content.Context
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CoroutineScope
@@ -20,7 +21,13 @@ import kotlinx.coroutines.launch
 
 interface TtsAudioPlayer {
     val playbackState: StateFlow<AudioPlaybackUiState>
-    fun loadAndPlay(audioUrl: String)
+    fun loadAndPlay(audioUrl: String, playbackSpeed: Float = 1.0f) {
+        loadPlaylistAndPlay(listOf(audioUrl), playbackSpeed)
+    }
+
+    fun loadPlaylistAndPlay(audioUrls: List<String>, playbackSpeed: Float = 1.0f)
+    fun setPlaybackSpeed(speed: Float)
+    fun jumpToTrack(trackIndex: Int)
     fun togglePlayPause()
     fun seekTo(positionMs: Long)
     fun replay()
@@ -45,6 +52,17 @@ class Media3TtsAudioPlayer(
             _playbackState.update { it.copy(isPlaying = isPlaying) }
         }
 
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val dur = exoPlayer.duration.coerceAtLeast(0L)
+            _playbackState.update {
+                it.copy(
+                    currentTrackIndex = exoPlayer.currentMediaItemIndex.coerceAtLeast(0),
+                    positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                    durationMs = if (dur > 0L) dur else 0L
+                )
+            }
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
@@ -58,6 +76,7 @@ class Media3TtsAudioPlayer(
                             isLoaded = true,
                             isPreparing = false,
                             hasEnded = false,
+                            currentTrackIndex = exoPlayer.currentMediaItemIndex.coerceAtLeast(0),
                             durationMs = dur,
                             playbackError = null
                         )
@@ -101,11 +120,16 @@ class Media3TtsAudioPlayer(
                 if (_playbackState.value.isLoaded) {
                     val dur = exoPlayer.duration.coerceAtLeast(0L)
                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val trackIdx = exoPlayer.currentMediaItemIndex.coerceAtLeast(0)
                     _playbackState.update { current ->
-                        if (current.positionMs != pos || current.durationMs != dur) {
+                        if (current.positionMs != pos ||
+                            current.durationMs != dur ||
+                            current.currentTrackIndex != trackIdx
+                        ) {
                             current.copy(
                                 positionMs = pos,
-                                durationMs = if (dur > 0L) dur else current.durationMs
+                                durationMs = if (dur > 0L) dur else current.durationMs,
+                                currentTrackIndex = trackIdx
                             )
                         } else {
                             current
@@ -119,16 +143,42 @@ class Media3TtsAudioPlayer(
 
     private fun itPositionOrZero(): Long = exoPlayer.currentPosition.coerceAtLeast(0L)
 
-    override fun loadAndPlay(audioUrl: String) {
+    override fun loadPlaylistAndPlay(audioUrls: List<String>, playbackSpeed: Float) {
+        if (audioUrls.isEmpty()) {
+            stop()
+            return
+        }
+        val safeSpeed = playbackSpeed.coerceIn(0.5f, 2.0f)
         _playbackState.value = AudioPlaybackUiState(
             isLoaded = true,
             isPreparing = true,
             isPlaying = false,
+            speed = safeSpeed,
+            currentTrackIndex = 0,
+            trackCount = audioUrls.size,
             playbackError = null
         )
-        exoPlayer.setMediaItem(MediaItem.fromUri(audioUrl))
+        exoPlayer.playbackParameters = PlaybackParameters(safeSpeed)
+        exoPlayer.setMediaItems(audioUrls.map { MediaItem.fromUri(it) }, 0, 0L)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+    }
+
+    override fun setPlaybackSpeed(speed: Float) {
+        val safeSpeed = speed.coerceIn(0.5f, 2.0f)
+        exoPlayer.playbackParameters = PlaybackParameters(safeSpeed)
+        _playbackState.update { it.copy(speed = safeSpeed) }
+    }
+
+    override fun jumpToTrack(trackIndex: Int) {
+        val count = _playbackState.value.trackCount
+        if (!_playbackState.value.isLoaded || trackIndex !in 0 until count) return
+        exoPlayer.seekTo(trackIndex, 0L)
+        exoPlayer.playWhenReady = true
+        exoPlayer.play()
+        _playbackState.update {
+            it.copy(currentTrackIndex = trackIndex, positionMs = 0L, hasEnded = false, playbackError = null)
+        }
     }
 
     override fun togglePlayPause() {
@@ -137,7 +187,7 @@ class Media3TtsAudioPlayer(
             exoPlayer.pause()
         } else {
             if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                exoPlayer.seekTo(0L)
+                exoPlayer.seekTo(0, 0L)
             }
             exoPlayer.play()
         }
@@ -155,15 +205,18 @@ class Media3TtsAudioPlayer(
 
     override fun replay() {
         if (!_playbackState.value.isLoaded) return
-        exoPlayer.seekTo(0L)
+        exoPlayer.seekTo(0, 0L)
         exoPlayer.playWhenReady = true
         exoPlayer.play()
-        _playbackState.update { it.copy(positionMs = 0L, hasEnded = false, playbackError = null) }
+        _playbackState.update {
+            it.copy(currentTrackIndex = 0, positionMs = 0L, hasEnded = false, playbackError = null)
+        }
     }
 
     override fun stop() {
         exoPlayer.stop()
-        _playbackState.value = AudioPlaybackUiState()
+        exoPlayer.clearMediaItems()
+        _playbackState.value = AudioPlaybackUiState(speed = _playbackState.value.speed)
     }
 
     override fun release() {

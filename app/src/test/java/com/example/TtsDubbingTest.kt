@@ -2,10 +2,15 @@ package com.example
 
 import android.content.Context
 import android.net.Uri
+import com.example.model.SubtitleCue
 import com.example.tts.AudioPlaybackUiState
 import com.example.tts.BackendTtsRepository
 import com.example.tts.BackendUrlValidator
+import com.example.tts.CueDubbingState
 import com.example.tts.DubbingJobState
+import com.example.tts.DubbingSourceMode
+import com.example.tts.Mp3Concatenator
+import com.example.tts.SrtDubbingParser
 import com.example.tts.TtsAudioPlayer
 import com.example.tts.TtsBackendApi
 import com.example.tts.TtsCreateRequestDto
@@ -20,34 +25,56 @@ import com.example.tts.VoicesResponseDto
 import com.example.ui.DubbingCoordinator
 import com.example.ui.TtsPollingConfig
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
+import java.util.concurrent.atomic.AtomicInteger
 
 private class FakeTtsAudioPlayer : TtsAudioPlayer {
     private val _state = MutableStateFlow(AudioPlaybackUiState())
     override val playbackState: StateFlow<AudioPlaybackUiState> = _state.asStateFlow()
 
+    val loadedPlaylists = mutableListOf<List<String>>()
     val loadedUrls = mutableListOf<String>()
+    val speedUpdates = mutableListOf<Float>()
+    val jumpedTracks = mutableListOf<Int>()
     var stopCount = 0
 
-    override fun loadAndPlay(audioUrl: String) {
-        loadedUrls += audioUrl
+    override fun loadPlaylistAndPlay(audioUrls: List<String>, playbackSpeed: Float) {
+        loadedPlaylists += audioUrls
+        loadedUrls += audioUrls
+        speedUpdates += playbackSpeed
         _state.value = AudioPlaybackUiState(
             isLoaded = true,
             isPlaying = true,
-            durationMs = 4500L
+            durationMs = 4500L,
+            speed = playbackSpeed,
+            currentTrackIndex = 0,
+            trackCount = audioUrls.size
         )
+    }
+
+    override fun setPlaybackSpeed(speed: Float) {
+        speedUpdates += speed
+        _state.update { it.copy(speed = speed) }
+    }
+
+    override fun jumpToTrack(trackIndex: Int) {
+        jumpedTracks += trackIndex
+        _state.update { it.copy(currentTrackIndex = trackIndex, isPlaying = true, hasEnded = false) }
     }
 
     override fun togglePlayPause() {
@@ -59,12 +86,12 @@ private class FakeTtsAudioPlayer : TtsAudioPlayer {
     }
 
     override fun replay() {
-        _state.value = _state.value.copy(positionMs = 0L, isPlaying = true, hasEnded = false)
+        _state.value = _state.value.copy(currentTrackIndex = 0, positionMs = 0L, isPlaying = true, hasEnded = false)
     }
 
     override fun stop() {
         stopCount++
-        _state.value = AudioPlaybackUiState()
+        _state.value = AudioPlaybackUiState(speed = _state.value.speed)
     }
 
     override fun release() = Unit
@@ -77,9 +104,13 @@ private class ScriptedTtsRepository(
     private val createResult: Result<TtsCreateResponseDto> = Result.success(
         TtsCreateResponseDto(job_id = "job-123", status = "queued")
     ),
-    private val pollSequence: List<Result<TtsJobStatusResponseDto>> = emptyList()
+    private val pollSequence: List<Result<TtsJobStatusResponseDto>> = emptyList(),
+    private val onCustomJob: (suspend (text: String, voiceId: String, language: String, speed: Float, callIndex: Int) -> Result<TtsCreateResponseDto>)? = null,
+    private val onCustomPoll: (suspend (jobId: String) -> Result<TtsJobStatusResponseDto>)? = null
 ) : TtsRepository {
     var createCalls = 0
+    val recordedSpeeds = mutableListOf<Float>()
+    val recordedTexts = mutableListOf<String>()
     private var pollIndex = 0
 
     override suspend fun fetchVoices(language: String): Result<List<VoiceOption>> = voicesResult
@@ -87,13 +118,23 @@ private class ScriptedTtsRepository(
     override suspend fun createTtsJob(
         text: String,
         voiceId: String,
-        language: String
+        language: String,
+        speed: Float
     ): Result<TtsCreateResponseDto> {
+        val currentIdx = createCalls
         createCalls++
+        recordedSpeeds += speed
+        recordedTexts += text
+        if (onCustomJob != null) {
+            return onCustomJob.invoke(text, voiceId, language, speed, currentIdx)
+        }
         return createResult
     }
 
     override suspend fun getTtsJobStatus(jobId: String): Result<TtsJobStatusResponseDto> {
+        if (onCustomPoll != null) {
+            return onCustomPoll.invoke(jobId)
+        }
         val next = if (pollSequence.isEmpty()) {
             Result.success(TtsJobStatusResponseDto(jobId, "failed", error = "No mock status"))
         } else {
@@ -323,4 +364,148 @@ class TtsDubbingTest {
             coordinator.release()
         }
     }
+
+    @Test
+    fun srtParserStripsBomHtmlTagsAndConvertsStudioCues() {
+        val rawSrt = """
+            |${'\uFEFF'}1
+            |00:00:01,250 --> 00:00:03,500
+            |<i>Xin chào</i> các bạn
+            |đang xem video!
+            |
+            |2
+            |00:00:04.100 --> 00:00:06.900
+            |<b>Hôm nay</b> chúng ta thử xe mới.
+        """.trimMargin()
+
+        val parsed = SrtDubbingParser.parseSrt(rawSrt)
+        assertEquals(2, parsed.size)
+        assertEquals(1, parsed[0].index)
+        assertEquals(1250L, parsed[0].startMs)
+        assertEquals(3500L, parsed[0].endMs)
+        assertEquals("Xin chào các bạn đang xem video!", parsed[0].text)
+        assertEquals("Hôm nay chúng ta thử xe mới.", parsed[1].text)
+
+        val studioCues = listOf(
+            SubtitleCue(index = 1, startMs = 0L, endMs = 1500L, text = "你好", translatedText = "Xin chào"),
+            SubtitleCue(index = 2, startMs = 1500L, endMs = 3000L, text = "   ", translatedText = "   "),
+            SubtitleCue(index = 3, startMs = 3000L, endMs = 4500L, text = "谢谢", translatedText = "")
+        )
+        val fromStudio = SrtDubbingParser.fromStudioCues(studioCues)
+        assertEquals(2, fromStudio.size)
+        assertEquals("Xin chào", fromStudio[0].text)
+        assertEquals("谢谢", fromStudio[1].text)
+    }
+
+    @Test
+    fun mp3ConcatenatorStripsIntermediateId3Tags() {
+        val id3v2 = byteArrayOf(
+            'I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(),
+            3, 0, 0, 0, 0, 0, 4,
+            1, 2, 3, 4
+        )
+        val id3v1Trailer = ByteArray(128).apply {
+            this[0] = 'T'.code.toByte()
+            this[1] = 'A'.code.toByte()
+            this[2] = 'G'.code.toByte()
+        }
+        val frame1 = byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x10)
+        val frame2 = byteArrayOf(0xFF.toByte(), 0xFB.toByte(), 0x20)
+
+        val chunk1 = id3v2 + frame1 + id3v1Trailer
+        val chunk2 = id3v2 + frame2
+
+        val combined = Mp3Concatenator.combineStreams(listOf(chunk1, chunk2))
+        val expected = id3v2 + frame1 + frame2
+        assertArrayEquals(expected, combined)
+    }
+
+    @Test
+    fun coordinatorRespectsConcurrencyLimitSpeedAndPartialRetryInSrtMode() = runTest {
+        val activeCreates = AtomicInteger(0)
+        val maxConcurrentSeen = AtomicInteger(0)
+        var failSecondCueOnce = true
+
+        val repo = ScriptedTtsRepository(
+            onCustomJob = { text, _, _, _, callIdx ->
+                val nowActive = activeCreates.incrementAndGet()
+                maxConcurrentSeen.updateAndGet { prev -> maxOf(prev, nowActive) }
+                delay(20L)
+                activeCreates.decrementAndGet()
+                if (failSecondCueOnce && text.contains("câu 2")) {
+                    failSecondCueOnce = false
+                    Result.failure(IllegalStateException("Lỗi tạm thời ở câu 2"))
+                } else {
+                    Result.success(TtsCreateResponseDto(job_id = "srt-job-$callIdx", status = "queued"))
+                }
+            },
+            onCustomPoll = { jobId ->
+                val activeNow = activeCreates.get()
+                maxConcurrentSeen.updateAndGet { prev -> maxOf(prev, activeNow) }
+                delay(10L)
+                Result.success(
+                    TtsJobStatusResponseDto(
+                        job_id = jobId,
+                        status = "succeeded",
+                        audio_url = "https://tts.hansub.app/api/v1/tts/$jobId/audio?expires=9999&sig=sig"
+                    )
+                )
+            }
+        )
+        val player = FakeTtsAudioPlayer()
+        val coordinator = DubbingCoordinator(
+            scope = this,
+            repository = repo,
+            audioPlayer = player,
+            pollingConfig = TtsPollingConfig(initialDelayMs = 5L, maxDelayMs = 10L, maxAttempts = 5),
+            clockMs = { testScheduler.currentTime }
+        )
+        try {
+            coordinator.loadVoices()
+            advanceUntilIdle()
+
+            coordinator.setSpeechSpeed(1.25f)
+            coordinator.setConcurrencyThreads(2)
+            coordinator.loadSrtFromStudio(
+                listOf(
+                    SubtitleCue(index = 1, startMs = 0L, endMs = 1000L, text = "一", translatedText = "Đây là câu 1"),
+                    SubtitleCue(index = 2, startMs = 1000L, endMs = 2000L, text = "二", translatedText = "Đây là câu 2"),
+                    SubtitleCue(index = 3, startMs = 2000L, endMs = 3000L, text = "三", translatedText = "Đây là câu 3"),
+                    SubtitleCue(index = 4, startMs = 3000L, endMs = 4000L, text = "四", translatedText = "Đây là câu 4")
+                )
+            )
+            assertEquals(DubbingSourceMode.SUBTITLE_SRT, coordinator.uiState.value.sourceMode)
+            assertEquals(4, coordinator.uiState.value.srtCues.size)
+
+            coordinator.generateDubbing()
+            advanceUntilIdle()
+
+            // Verify concurrency never exceeded 2 threads and speed 1.25f was propagated
+            assertTrue("Expected maxConcurrentSeen <= 2 but was ${maxConcurrentSeen.get()}", maxConcurrentSeen.get() <= 2)
+            assertTrue(repo.recordedSpeeds.all { it == 1.25f })
+            assertTrue(player.speedUpdates.contains(1.25f))
+
+            val partialBatch = coordinator.uiState.value.jobState as DubbingJobState.BatchCompleted
+            assertEquals(4, partialBatch.totalCues)
+            assertEquals(3, partialBatch.succeededUrls.size)
+            assertEquals(1, partialBatch.failedCues)
+            assertTrue(coordinator.uiState.value.srtCues[1].state is CueDubbingState.Failed)
+
+            // Retry only failed cues
+            coordinator.retryFailedSrtCues()
+            advanceUntilIdle()
+
+            val completedBatch = coordinator.uiState.value.jobState as DubbingJobState.BatchCompleted
+            assertEquals(4, completedBatch.succeededUrls.size)
+            assertEquals(0, completedBatch.failedCues)
+            assertEquals(5, repo.createCalls)
+
+            // Play specific cue in playlist
+            coordinator.playCueAtPosition(2)
+            assertEquals(2, player.jumpedTracks.lastOrNull())
+        } finally {
+            coordinator.release()
+        }
+    }
 }
+
