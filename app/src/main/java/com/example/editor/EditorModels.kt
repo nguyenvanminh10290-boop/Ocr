@@ -199,7 +199,8 @@ data class EditorCueItem(
     val speechSpeed: Float = 1.0f,
     val dubbingState: CueDubbingState = CueDubbingState.Idle,
     val audioUrl: String? = null,
-    val localAudioPath: String? = null
+    val localAudioPath: String? = null,
+    val audioDurationMs: Long = 0L
 ) {
     val effectiveVoiceLabel: String
         get() = voiceName?.takeIf { it.isNotBlank() } ?: voiceId ?: "Theo giọng chung"

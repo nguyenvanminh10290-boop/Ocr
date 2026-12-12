@@ -3,6 +3,8 @@ package com.example
 import android.content.Context
 import android.net.Uri
 import com.example.editor.CapCutTemplates
+import com.example.editor.CueSlotFitCalculator
+import com.example.editor.EditorCueItem
 import com.example.editor.EditorFontItem
 import com.example.editor.FontLibraryManager
 import com.example.editor.SubtitleAlign
@@ -21,6 +23,8 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -347,6 +351,99 @@ class VideoEditorTest {
             assertFalse(coordinator.uiState.value.isMirrored)
             coordinator.toggleMirror()
             assertTrue(coordinator.uiState.value.isMirrored)
+        } finally {
+            coordinator.release()
+        }
+    }
+
+    @Test
+    fun cueSlotFitCalculatorAcceleratesLongAudioAndClampsAtVideoEnd() {
+        val cues = listOf(
+            EditorCueItem(id = "c1", index = 1, startMs = 0L, endMs = 2000L, sourceText = "一", subtitleText = "Dài vừa", speechSpeed = 1.0f),
+            EditorCueItem(id = "c2", index = 2, startMs = 2000L, endMs = 3000L, sourceText = "二", subtitleText = "Quá dài", speechSpeed = 1.0f),
+            EditorCueItem(id = "c3", index = 3, startMs = 4960L, endMs = 6000L, sourceText = "三", subtitleText = "Cuối video", speechSpeed = 1.0f)
+        )
+        val rawDurations = mapOf(
+            "c1" to 2800L, // needs ~1.42x to fit into [0..1975ms]
+            "c2" to 6000L, // even 1.85x (~3243ms) > 2935ms slot -> must be hard trimmed!
+            "c3" to 1200L  // starts at 4960ms on a 5000ms video -> shouldSkipPastVideoEnd
+        )
+
+        val fits = CueSlotFitCalculator.computeSequenceFits(
+            dubbedCues = cues,
+            rawDurationsMs = rawDurations,
+            videoDurationMs = 5000L,
+            videoSpeed = 1.0f,
+            autoFitVoiceToSlot = true
+        )
+
+        assertEquals(3, fits.size)
+
+        // Cue 1: auto-accelerated inside 1.0f..1.85f and NOT trimmed
+        val fit1 = fits[0]
+        assertTrue(fit1.isAutoAccelerated)
+        assertTrue(fit1.effectiveSpeed > 1.35f && fit1.effectiveSpeed <= CueSlotFitCalculator.MAX_AUTO_FIT_SPEED)
+        assertFalse(fit1.isHardTrimmed)
+        assertNull(fit1.clipEndSourceMs)
+        assertEquals(0L, fit1.targetStartOutputMs)
+
+        // Cue 2: capped at MAX_AUTO_FIT_SPEED (1.85x) and clipped so it never spills past Cue 3
+        val fit2 = fits[1]
+        assertEquals(CueSlotFitCalculator.MAX_AUTO_FIT_SPEED, fit2.effectiveSpeed, 0.01f)
+        assertTrue(fit2.isHardTrimmed)
+        assertNotNull(fit2.clipEndSourceMs)
+        assertTrue(fit2.targetStartOutputMs + fit2.expectedOutputDurationMs <= fits[2].targetStartOutputMs)
+
+        // Cue 3: starts at 4960ms on 5000ms video -> skipped so audio doesn't run past video end
+        assertTrue(fits[2].shouldSkipPastVideoEnd)
+    }
+
+    @Test
+    fun cueSlotFitCalculatorRespectsAutoFitDisabledWhileStillClampingPastVideoEnd() {
+        val cues = listOf(
+            EditorCueItem(id = "c1", index = 1, startMs = 0L, endMs = 2000L, sourceText = "一", subtitleText = "Câu 1", speechSpeed = 1.0f),
+            EditorCueItem(id = "c2", index = 2, startMs = 2000L, endMs = 5000L, sourceText = "二", subtitleText = "Câu 2", speechSpeed = 1.1f)
+        )
+        val rawDurations = mapOf(
+            "c1" to 3000L,
+            "c2" to 5000L // at 1.1f = ~4545ms -> overflows 3000ms remaining before 5000ms video end
+        )
+
+        val fits = CueSlotFitCalculator.computeSequenceFits(
+            dubbedCues = cues,
+            rawDurationsMs = rawDurations,
+            videoDurationMs = 5000L,
+            videoSpeed = 1.0f,
+            autoFitVoiceToSlot = false
+        )
+
+        assertEquals(1.0f, fits[0].effectiveSpeed, 0.001f)
+        assertFalse(fits[0].isAutoAccelerated)
+
+        assertEquals(1.1f, fits[1].effectiveSpeed, 0.001f)
+        assertTrue(fits[1].isHardTrimmed)
+        assertNotNull(fits[1].clipEndSourceMs)
+        assertTrue(fits[1].targetStartOutputMs + fits[1].expectedOutputDurationMs <= 5000L)
+    }
+
+    @Test
+    fun coordinatorAutoFitAndTimelineZoomUpdatesRespectBounds() = runTest {
+        val coordinator = VideoEditorCoordinator(
+            scope = this,
+            ttsRepository = EditorRecordingTtsRepository(),
+            audioDurationProvider = { 2400L }
+        )
+        try {
+            assertTrue(coordinator.uiState.value.autoFitVoiceToSlot)
+            coordinator.setAutoFitVoiceToSlot(false)
+            assertFalse(coordinator.uiState.value.autoFitVoiceToSlot)
+            coordinator.setAutoFitVoiceToSlot(true)
+            assertTrue(coordinator.uiState.value.autoFitVoiceToSlot)
+
+            coordinator.setTimelineZoomScale(10f)
+            assertEquals(4.0f, coordinator.uiState.value.timelineZoomScale, 0.001f)
+            coordinator.setTimelineZoomScale(0.1f)
+            assertEquals(0.75f, coordinator.uiState.value.timelineZoomScale, 0.001f)
         } finally {
             coordinator.release()
         }

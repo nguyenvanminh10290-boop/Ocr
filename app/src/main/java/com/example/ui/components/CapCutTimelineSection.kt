@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -40,8 +42,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -56,15 +61,16 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -72,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.editor.BlurOverlayConfig
 import com.example.editor.CapCutTemplates
+import com.example.editor.CueSlotFitCalculator
 import com.example.editor.CustomTextItem
 import com.example.editor.EditorCueItem
 import com.example.editor.SubtitlePosition
@@ -95,6 +102,7 @@ import com.example.ui.theme.StudioSurfaceHighlight
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import java.util.Locale
 import kotlin.math.abs
@@ -320,12 +328,15 @@ fun CapCutMultiTrackTimeline(
     customTexts: List<CustomTextItem>,
     selectedCueIndex: Int,
     selectedCustomTextId: String?,
-    currentPositionMs: Long,
+    playheadMsFlow: StateFlow<Long>,
     durationMs: Long,
     videoSpeed: Float,
     isMirrored: Boolean,
+    autoFitVoiceToSlot: Boolean,
+    timelineZoomScale: Float,
     failedCueCount: Int,
     isSynthesizingBatch: Boolean,
+    onTimelineZoomChange: (Float) -> Unit,
     onSeekTo: (Long) -> Unit,
     onSelectCue: (Int) -> Unit,
     onUpdateCueTiming: (Int, Long, Long) -> Unit,
@@ -336,36 +347,54 @@ fun CapCutMultiTrackTimeline(
 ) {
     val density = LocalDensity.current
     val scrollState = rememberScrollState()
-    val dpPerSecond = 54f
+    val textMeasurer = rememberTextMeasurer()
+
+    val safeZoom = timelineZoomScale.coerceIn(0.75f, 4.0f)
+    val dpPerSecond = 56f * safeZoom
     val pxPerMs = with(density) { dpPerSecond.dp.toPx() / 1000f }
 
-    val effectiveDurationMs = maxOf(
-        durationMs,
-        cues.maxOfOrNull { it.endMs } ?: 0L,
-        customTexts.maxOfOrNull { it.endMs } ?: 0L,
-        5_000L
-    )
+    val effectiveDurationMs = remember(durationMs, cues, customTexts) {
+        maxOf(
+            durationMs,
+            cues.maxOfOrNull { it.endMs } ?: 0L,
+            customTexts.maxOfOrNull { it.endMs } ?: 0L,
+            5_000L
+        )
+    }
+
+    val fitResultsById = remember(cues, durationMs, videoSpeed, autoFitVoiceToSlot) {
+        CueSlotFitCalculator.computeSequenceFits(
+            dubbedCues = cues,
+            rawDurationsMs = cues.associate { it.id to it.audioDurationMs },
+            videoDurationMs = durationMs,
+            videoSpeed = videoSpeed,
+            autoFitVoiceToSlot = autoFitVoiceToSlot
+        ).associateBy { it.cueId }
+    }
 
     var isProgrammaticScroll by remember { mutableStateOf(false) }
+    var isActiveCueDragging by remember { mutableStateOf(false) }
 
-    // Keep timeline scroll synchronized with video playhead
-    LaunchedEffect(currentPositionMs, pxPerMs, effectiveDurationMs) {
-        if (!scrollState.isScrollInProgress) {
-            val targetPx = (currentPositionMs.coerceIn(0L, effectiveDurationMs) * pxPerMs).roundToInt()
-            if (abs(scrollState.value - targetPx) > 2) {
-                isProgrammaticScroll = true
-                scrollState.scrollTo(targetPx)
-                isProgrammaticScroll = false
+    // Scroll playhead smoothly WITHOUT recomposing CapCutMultiTrackTimeline on every frame
+    LaunchedEffect(playheadMsFlow, pxPerMs, effectiveDurationMs) {
+        playheadMsFlow.collect { posMs ->
+            if (!scrollState.isScrollInProgress && !isActiveCueDragging) {
+                val targetPx = (posMs.coerceIn(0L, effectiveDurationMs) * pxPerMs).roundToInt()
+                if (abs(scrollState.value - targetPx) > 2) {
+                    isProgrammaticScroll = true
+                    scrollState.scrollTo(targetPx)
+                    isProgrammaticScroll = false
+                }
             }
         }
     }
 
-    // Scrub video playhead when user scrolls the CapCut timeline
+    // Scrub video playhead when user swipes the timeline
     LaunchedEffect(scrollState, pxPerMs, effectiveDurationMs) {
         snapshotFlow { scrollState.value to scrollState.isScrollInProgress }
             .distinctUntilChanged()
             .collect { (scrollPx, inProgress) ->
-                if (inProgress && !isProgrammaticScroll && pxPerMs > 0f) {
+                if (inProgress && !isProgrammaticScroll && !isActiveCueDragging && pxPerMs > 0f) {
                     val targetMs = (scrollPx / pxPerMs).roundToLong().coerceIn(0L, effectiveDurationMs)
                     onSeekTo(targetMs)
                 }
@@ -382,7 +411,7 @@ fun CapCutMultiTrackTimeline(
             modifier = Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Header + Failed Retry Action Pill
+            // Header + Zoom Controls + Failed Retry Pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -390,37 +419,102 @@ fun CapCutMultiTrackTimeline(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Timeline CapCut (Kéo mép trắng để chỉnh thời gian)",
+                        text = "Timeline CapCut (Kéo mép trắng hoặc thu phóng)",
                         style = MaterialTheme.typography.labelLarge,
-                        color = TextPrimary
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     val selectedCue = cues.getOrNull(selectedCueIndex)
+                    val selectedFit = selectedCue?.let { fitResultsById[it.id] }
+                    val cueMetaText = if (selectedCue != null) {
+                        val slotSec = String.format(Locale.US, "%.1fs", (selectedCue.endMs - selectedCue.startMs) / 1000f)
+                        val ttsSuffix = when {
+                            selectedCue.audioDurationMs <= 0L -> ""
+                            selectedFit?.isHardTrimmed == true -> " • TTS ${formatSec(selectedCue.audioDurationMs)} -> nén & cắt nhẹ"
+                            selectedFit?.isAutoAccelerated == true -> " • TTS ${formatSec(selectedCue.audioDurationMs)} -> khớp ${formatTrackSpeed(selectedFit.effectiveSpeed)}x"
+                            else -> " • TTS ${formatSec(selectedCue.audioDurationMs)}"
+                        }
+                        "Câu #${selectedCue.index} ($slotSec): ${SrtFormatter.formatCompactTime(selectedCue.startMs)} → ${SrtFormatter.formatCompactTime(selectedCue.endMs)}$ttsSuffix"
+                    } else {
+                        "Vuốt thanh timeline để tua từng khung"
+                    }
                     Text(
-                        text = if (selectedCue != null) {
-                            "Câu #${selectedCue.index}: ${SrtFormatter.formatCompactTime(selectedCue.startMs)} → ${SrtFormatter.formatCompactTime(selectedCue.endMs)}"
-                        } else {
-                            "Vuốt thanh timeline để tua từng khung"
-                        },
+                        text = cueMetaText,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = TextMuted
+                        color = if (selectedFit?.isHardTrimmed == true) AmberLight else TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                if (failedCueCount > 0) {
-                    FilledTonalButton(
-                        onClick = onRetryFailedCues,
-                        enabled = !isSynthesizingBatch,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = RoseContainer,
-                            contentColor = RoseError
-                        ),
-                        modifier = Modifier
-                            .heightIn(min = 40.dp)
-                            .testTag("timeline_retry_failed_cues_button")
+                // Zoom Controls (- / % / +)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = StudioSurfaceElevated,
+                        border = BorderStroke(1.dp, StudioOutline)
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Lồng lại $failedCueCount lỗi", style = MaterialTheme.typography.labelMedium)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 40.dp, height = 40.dp)
+                                    .clickable { onTimelineZoomChange(safeZoom - 0.45f) }
+                                    .testTag("timeline_zoom_out_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.ZoomOut, contentDescription = "Thu nhỏ timeline", tint = TextPrimary, modifier = Modifier.size(18.dp))
+                            }
+                            Text(
+                                text = "${(safeZoom * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = AmberLight,
+                                modifier = Modifier
+                                    .clickable {
+                                        val next = when {
+                                            safeZoom < 1.5f -> 1.75f
+                                            safeZoom < 2.5f -> 2.8f
+                                            else -> 1.0f
+                                        }
+                                        onTimelineZoomChange(next)
+                                    }
+                                    .padding(horizontal = 6.dp)
+                                    .testTag("timeline_zoom_preset_chip")
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 40.dp, height = 40.dp)
+                                    .clickable { onTimelineZoomChange(safeZoom + 0.45f) }
+                                    .testTag("timeline_zoom_in_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.ZoomIn, contentDescription = "Phóng to timeline", tint = TextPrimary, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+
+                    if (failedCueCount > 0) {
+                        FilledTonalButton(
+                            onClick = onRetryFailedCues,
+                            enabled = !isSynthesizingBatch,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = RoseContainer,
+                                contentColor = RoseError
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 40.dp)
+                                .testTag("timeline_retry_failed_cues_button")
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Lồng lại $failedCueCount", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
             }
@@ -434,8 +528,26 @@ fun CapCutMultiTrackTimeline(
                     .border(1.dp, StudioOutline, RoundedCornerShape(10.dp))
             ) {
                 val halfViewportDp = maxWidth / 2
-                val timelineWidthDp = with(density) { (effectiveDurationMs * pxPerMs).toDp() }.coerceAtLeast(160.dp)
-                val trackHeightTotal = if (customTexts.isNotEmpty()) 136.dp else 104.dp
+                val viewportWidthPx = with(density) { maxWidth.toPx() }
+                val timelineWidthDp = with(density) { (effectiveDurationMs * pxPerMs).toDp() }.coerceAtLeast(180.dp)
+                val trackHeightTotal = if (customTexts.isNotEmpty()) 158.dp else 124.dp
+
+                // Only compose cues visible in current scroll viewport (+/- 2s buffer) + selected cue
+                val visibleWindowMs by remember(pxPerMs, viewportWidthPx, effectiveDurationMs) {
+                    derivedStateOf {
+                        val halfPx = viewportWidthPx / 2f
+                        val scrollPx = scrollState.value.toFloat()
+                        val minMs = (((scrollPx - halfPx) / pxPerMs).toLong() - 2_000L).coerceAtLeast(0L)
+                        val maxMs = (((scrollPx + halfPx) / pxPerMs).toLong() + 2_000L).coerceAtMost(effectiveDurationMs)
+                        minMs..maxMs
+                    }
+                }
+
+                val rulerLabelStyle = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 9.5.sp,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    color = TextMuted
+                )
 
                 Box(
                     modifier = Modifier
@@ -445,7 +557,7 @@ fun CapCutMultiTrackTimeline(
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .horizontalScroll(scrollState)
+                            .horizontalScroll(scrollState, enabled = !isActiveCueDragging)
                             .testTag("capcut_proportional_timeline")
                     ) {
                         Spacer(modifier = Modifier.width(halfViewportDp))
@@ -456,11 +568,11 @@ fun CapCutMultiTrackTimeline(
                                 .fillMaxHeight()
                         ) {
                             Column(modifier = Modifier.fillMaxSize()) {
-                                // Time Ruler (tap anywhere to seek)
-                                Box(
+                                // Fast Canvas Time Ruler (draws ticks + labels ONLY inside visible viewport)
+                                Canvas(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(22.dp)
+                                        .height(24.dp)
                                         .pointerInput(effectiveDurationMs, pxPerMs) {
                                             detectTapGestures { offset ->
                                                 val clickedMs = (offset.x / pxPerMs).roundToLong().coerceIn(0L, effectiveDurationMs)
@@ -468,35 +580,36 @@ fun CapCutMultiTrackTimeline(
                                             }
                                         }
                                 ) {
-                                    Canvas(modifier = Modifier.fillMaxSize()) {
-                                        val stepMs = 1000L
-                                        var t = 0L
-                                        while (t <= effectiveDurationMs) {
-                                            val x = t * pxPerMs
-                                            val isMajor = t % 2000L == 0L
-                                            drawLine(
-                                                color = if (isMajor) Color(0x88FFFFFF) else Color(0x44FFFFFF),
-                                                start = Offset(x, size.height - if (isMajor) 9.dp.toPx() else 5.dp.toPx()),
-                                                end = Offset(x, size.height),
-                                                strokeWidth = if (isMajor) 1.5.dp.toPx() else 1.dp.toPx()
-                                            )
-                                            t += stepMs
-                                        }
+                                    val majorStepMs = when {
+                                        dpPerSecond >= 150f -> 1_000L
+                                        dpPerSecond >= 85f -> 2_000L
+                                        else -> 4_000L
                                     }
-                                    var t = 0L
-                                    while (t <= effectiveDurationMs) {
-                                        val xDp = with(density) { (t * pxPerMs).toDp() }
-                                        Text(
-                                            text = SrtFormatter.formatCompactTime(t),
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontSize = 9.sp,
-                                                fontFamily = JetBrainsMonoFontFamily
-                                            ),
-                                            color = TextMuted,
-                                            modifier = Modifier
-                                                .offset(x = xDp + 2.dp, y = 1.dp)
+                                    val minorStepMs = if (majorStepMs >= 2_000L) 1_000L else 500L
+
+                                    val startTick = ((visibleWindowMs.first / minorStepMs) * minorStepMs).coerceAtLeast(0L)
+                                    val endTick = visibleWindowMs.last.coerceAtMost(effectiveDurationMs)
+                                    var t = startTick
+                                    while (t <= endTick) {
+                                        val x = t * pxPerMs
+                                        val isMajor = t % majorStepMs == 0L
+                                        drawLine(
+                                            color = if (isMajor) Color(0x99FFFFFF) else Color(0x44FFFFFF),
+                                            start = Offset(x, size.height - if (isMajor) 10.dp.toPx() else 5.dp.toPx()),
+                                            end = Offset(x, size.height),
+                                            strokeWidth = if (isMajor) 1.5.dp.toPx() else 1.dp.toPx()
                                         )
-                                        t += 2000L
+                                        if (isMajor) {
+                                            val layout = textMeasurer.measure(
+                                                text = SrtFormatter.formatCompactTime(t),
+                                                style = rulerLabelStyle
+                                            )
+                                            drawText(
+                                                textLayoutResult = layout,
+                                                topLeft = Offset(x + 2.dp.toPx(), 1.dp.toPx())
+                                            )
+                                        }
+                                        t += minorStepMs
                                     }
                                 }
 
@@ -504,7 +617,7 @@ fun CapCutMultiTrackTimeline(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(34.dp)
+                                        .height(38.dp)
                                         .padding(vertical = 2.dp)
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(
@@ -543,176 +656,30 @@ fun CapCutMultiTrackTimeline(
                                     }
                                 }
 
-                                // Track T: Subtitle + Voiceover Blocks with Left/Right Trim Handles
+                                // Track T: Large 58dp Subtitle + Voiceover Blocks with Viewport Culling & Jitter-Free Handles
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(44.dp)
+                                        .height(58.dp)
                                         .padding(vertical = 2.dp)
                                 ) {
                                     cues.forEachIndexed { idx, cue ->
                                         val isSelected = idx == selectedCueIndex
-                                        val blockStartDp = with(density) { (cue.startMs * pxPerMs).toDp() }
-                                        val blockWidthDp = with(density) {
-                                            ((cue.endMs - cue.startMs).coerceAtLeast(250L) * pxPerMs).toDp()
-                                        }.coerceAtLeast(36.dp)
+                                        val intersects = cue.endMs >= visibleWindowMs.first && cue.startMs <= visibleWindowMs.last
+                                        if (!isSelected && !intersects) return@forEachIndexed
 
-                                        val currentCue by rememberUpdatedState(cue)
-                                        val currentUpdateTiming by rememberUpdatedState(onUpdateCueTiming)
-                                        val currentShiftTiming by rememberUpdatedState(onShiftCueTiming)
-                                        var leftResidPx by remember(cue.id) { mutableFloatStateOf(0f) }
-                                        var rightResidPx by remember(cue.id) { mutableFloatStateOf(0f) }
-                                        var moveResidPx by remember(cue.id) { mutableFloatStateOf(0f) }
-
-                                        val bgColor = when {
-                                            cue.dubbingState is CueDubbingState.Failed -> Color(0xFF9E2A38)
-                                            isSelected -> Color(0xFFD48806)
-                                            else -> Color(0xFF9B6407)
-                                        }
-
-                                        Box(
-                                            modifier = Modifier
-                                                .offset(x = blockStartDp)
-                                                .width(blockWidthDp)
-                                                .fillMaxHeight()
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(bgColor)
-                                                .border(
-                                                    width = if (isSelected) 2.dp else 1.dp,
-                                                    color = if (isSelected) Color.White else Color(0x44FFFFFF),
-                                                    shape = RoundedCornerShape(6.dp)
-                                                )
-                                                .testTag("timeline_subtitle_block_${cue.index}")
-                                        ) {
-                                            // Main block body (tap to select, drag to shift cue in time)
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxSize()
-                                                    .padding(horizontal = if (isSelected) 14.dp else 4.dp)
-                                                    .clickable { onSelectCue(idx) }
-                                                    .then(
-                                                        if (isSelected) {
-                                                            Modifier.pointerInput(cue.id, pxPerMs) {
-                                                                detectDragGestures(
-                                                                    onDragStart = { moveResidPx = 0f },
-                                                                    onDrag = { change, dragAmount ->
-                                                                        change.consume()
-                                                                        moveResidPx += dragAmount.x
-                                                                        val deltaMs = (moveResidPx / pxPerMs).roundToLong()
-                                                                        if (abs(deltaMs) >= 35L) {
-                                                                            moveResidPx -= deltaMs * pxPerMs
-                                                                            currentShiftTiming(idx, deltaMs)
-                                                                        }
-                                                                    }
-                                                                )
-                                                            }
-                                                        } else {
-                                                            Modifier
-                                                        }
-                                                    ),
-                                                contentAlignment = Alignment.CenterStart
-                                            ) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                ) {
-                                                    val dotColor = when (cue.dubbingState) {
-                                                        is CueDubbingState.Succeeded -> JadeSecondary
-                                                        CueDubbingState.Processing, CueDubbingState.Queued -> AmberLight
-                                                        is CueDubbingState.Failed -> Color(0xFFFFB3BC)
-                                                        CueDubbingState.Idle -> Color(0x99FFFFFF)
-                                                    }
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(6.dp)
-                                                            .clip(CircleShape)
-                                                            .background(dotColor)
-                                                    )
-                                                    Text(
-                                                        text = "#${cue.index} ${cue.subtitleText}",
-                                                        style = MaterialTheme.typography.labelSmall.copy(
-                                                            fontWeight = FontWeight.Bold,
-                                                            fontSize = 11.sp
-                                                        ),
-                                                        color = Color.White,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-
-                                            // Thick CapCut White Left & Right Trim Handles on selected block
-                                            if (isSelected) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .align(Alignment.CenterStart)
-                                                        .width(14.dp)
-                                                        .fillMaxHeight()
-                                                        .background(Color.White)
-                                                        .pointerInput(cue.id, pxPerMs) {
-                                                            detectDragGestures(
-                                                                onDragStart = { leftResidPx = 0f },
-                                                                onDrag = { change, dragAmount ->
-                                                                    change.consume()
-                                                                    leftResidPx += dragAmount.x
-                                                                    val deltaMs = (leftResidPx / pxPerMs).roundToLong()
-                                                                    if (abs(deltaMs) >= 30L) {
-                                                                        leftResidPx -= deltaMs * pxPerMs
-                                                                        currentUpdateTiming(
-                                                                            idx,
-                                                                            currentCue.startMs + deltaMs,
-                                                                            currentCue.endMs
-                                                                        )
-                                                                    }
-                                                                }
-                                                            )
-                                                        }
-                                                        .testTag("timeline_left_trim_${cue.index}"),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .width(2.dp)
-                                                            .height(14.dp)
-                                                            .background(Color(0xFF3A3D45), RoundedCornerShape(1.dp))
-                                                    )
-                                                }
-
-                                                Box(
-                                                    modifier = Modifier
-                                                        .align(Alignment.CenterEnd)
-                                                        .width(14.dp)
-                                                        .fillMaxHeight()
-                                                        .background(Color.White)
-                                                        .pointerInput(cue.id, pxPerMs) {
-                                                            detectDragGestures(
-                                                                onDragStart = { rightResidPx = 0f },
-                                                                onDrag = { change, dragAmount ->
-                                                                    change.consume()
-                                                                    rightResidPx += dragAmount.x
-                                                                    val deltaMs = (rightResidPx / pxPerMs).roundToLong()
-                                                                    if (abs(deltaMs) >= 30L) {
-                                                                        rightResidPx -= deltaMs * pxPerMs
-                                                                        currentUpdateTiming(
-                                                                            idx,
-                                                                            currentCue.startMs,
-                                                                            currentCue.endMs + deltaMs
-                                                                        )
-                                                                    }
-                                                                }
-                                                            )
-                                                        }
-                                                        .testTag("timeline_right_trim_${cue.index}"),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .width(2.dp)
-                                                            .height(14.dp)
-                                                            .background(Color(0xFF3A3D45), RoundedCornerShape(1.dp))
-                                                    )
-                                                }
-                                            }
+                                        key(cue.id) {
+                                            TimelineCueBlock(
+                                                cue = cue,
+                                                cueListIndex = idx,
+                                                isSelected = isSelected,
+                                                pxPerMs = pxPerMs,
+                                                fitResult = fitResultsById[cue.id],
+                                                onSelectCue = onSelectCue,
+                                                onUpdateCueTiming = onUpdateCueTiming,
+                                                onShiftCueTiming = onShiftCueTiming,
+                                                onDragActiveChanged = { active -> isActiveCueDragging = active }
+                                            )
                                         }
                                     }
                                 }
@@ -722,42 +689,47 @@ fun CapCutMultiTrackTimeline(
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(30.dp)
+                                            .height(34.dp)
                                             .padding(vertical = 2.dp)
                                     ) {
                                         customTexts.forEach { custom ->
-                                            val startDp = with(density) { (custom.startMs * pxPerMs).toDp() }
-                                            val widthDp = with(density) {
-                                                ((custom.endMs - custom.startMs).coerceAtLeast(300L) * pxPerMs).toDp()
-                                            }.coerceAtLeast(40.dp)
                                             val isCustomSelected = custom.id == selectedCustomTextId
+                                            val intersects = custom.endMs >= visibleWindowMs.first && custom.startMs <= visibleWindowMs.last
+                                            if (!isCustomSelected && !intersects) return@forEach
 
-                                            Box(
-                                                modifier = Modifier
-                                                    .offset(x = startDp)
-                                                    .width(widthDp)
-                                                    .fillMaxHeight()
-                                                    .clip(RoundedCornerShape(5.dp))
-                                                    .background(if (isCustomSelected) JadeContainer else Color(0xFF28223D))
-                                                    .border(
-                                                        width = if (isCustomSelected) 1.5.dp else 1.dp,
-                                                        color = if (isCustomSelected) JadeSecondary else IndigoTertiary,
-                                                        shape = RoundedCornerShape(5.dp)
+                                            key(custom.id) {
+                                                val startDp = with(density) { (custom.startMs * pxPerMs).toDp() }
+                                                val widthDp = with(density) {
+                                                    ((custom.endMs - custom.startMs).coerceAtLeast(300L) * pxPerMs).toDp()
+                                                }.coerceAtLeast(44.dp)
+
+                                                Box(
+                                                    modifier = Modifier
+                                                        .offset(x = startDp)
+                                                        .width(widthDp)
+                                                        .fillMaxHeight()
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(if (isCustomSelected) JadeContainer else Color(0xFF28223D))
+                                                        .border(
+                                                            width = if (isCustomSelected) 1.5.dp else 1.dp,
+                                                            color = if (isCustomSelected) JadeSecondary else IndigoTertiary,
+                                                            shape = RoundedCornerShape(6.dp)
+                                                        )
+                                                        .clickable {
+                                                            onSelectCustomText(custom.id)
+                                                            onSeekTo(custom.startMs + 40L)
+                                                        }
+                                                        .padding(horizontal = 6.dp),
+                                                    contentAlignment = Alignment.CenterStart
+                                                ) {
+                                                    Text(
+                                                        text = "Aa ${custom.text}",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                                        color = TextPrimary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
                                                     )
-                                                    .clickable {
-                                                        onSelectCustomText(custom.id)
-                                                        onSeekTo(custom.startMs + 40L)
-                                                    }
-                                                    .padding(horizontal = 6.dp),
-                                                contentAlignment = Alignment.CenterStart
-                                            ) {
-                                                Text(
-                                                    text = "Aa ${custom.text}",
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                    color = TextPrimary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
+                                                }
                                             }
                                         }
                                     }
@@ -768,7 +740,7 @@ fun CapCutMultiTrackTimeline(
                         Spacer(modifier = Modifier.width(halfViewportDp))
                     }
 
-                    // Centered Fixed White Vertical Playhead Needle (CapCut signature)
+                    // Centered Fixed White Vertical Playhead Needle
                     Box(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -832,6 +804,274 @@ fun CapCutMultiTrackTimeline(
 }
 
 @Composable
+private fun TimelineCueBlock(
+    cue: EditorCueItem,
+    cueListIndex: Int,
+    isSelected: Boolean,
+    pxPerMs: Float,
+    fitResult: com.example.editor.CueVoiceFitResult?,
+    onSelectCue: (Int) -> Unit,
+    onUpdateCueTiming: (Int, Long, Long) -> Unit,
+    onShiftCueTiming: (Int, Long) -> Unit,
+    onDragActiveChanged: (Boolean) -> Unit
+) {
+    val density = LocalDensity.current
+    val currentCue by rememberUpdatedState(cue)
+    val currentUpdateTiming by rememberUpdatedState(onUpdateCueTiming)
+    val currentShiftTiming by rememberUpdatedState(onShiftCueTiming)
+    val currentOnDragActive by rememberUpdatedState(onDragActiveChanged)
+
+    // Stationary anchor while actively dragging so pointerInput never suffers local-coordinate bounce
+    var isDraggingHandle by remember { mutableStateOf(false) }
+    var anchorStartMs by remember { mutableLongStateOf(cue.startMs) }
+    var anchorEndMs by remember { mutableLongStateOf(cue.endMs) }
+    if (!isDraggingHandle) {
+        anchorStartMs = cue.startMs
+        anchorEndMs = cue.endMs
+    }
+
+    var dragOriginStartMs by remember { mutableLongStateOf(cue.startMs) }
+    var dragOriginEndMs by remember { mutableLongStateOf(cue.endMs) }
+    var dragTotalPx by remember { mutableFloatStateOf(0f) }
+
+    val blockStartDp = with(density) { (cue.startMs * pxPerMs).toDp() }
+    val blockWidthDp = with(density) {
+        ((cue.endMs - cue.startMs).coerceAtLeast(250L) * pxPerMs).toDp()
+    }.coerceAtLeast(48.dp)
+
+    val anchorStartDp = with(density) { (anchorStartMs * pxPerMs).toDp() }
+    val anchorWidthDp = with(density) {
+        ((anchorEndMs - anchorStartMs).coerceAtLeast(250L) * pxPerMs).toDp()
+    }.coerceAtLeast(48.dp)
+
+    val bgColor = when {
+        cue.dubbingState is CueDubbingState.Failed -> Color(0xFF9E2A38)
+        fitResult?.isHardTrimmed == true -> Color(0xFFB55D06)
+        isSelected -> Color(0xFFD48806)
+        else -> Color(0xFF9B6407)
+    }
+
+    // 1. Visual Block (resizes smoothly at 60fps during drag)
+    Box(
+        modifier = Modifier
+            .offset(x = blockStartDp)
+            .width(blockWidthDp)
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .border(
+                width = if (isSelected) 2.dp else 1.dp,
+                color = if (isSelected) Color.White else Color(0x44FFFFFF),
+                shape = RoundedCornerShape(8.dp)
+            )
+            .testTag("timeline_subtitle_block_${cue.index}")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = if (isSelected) 20.dp else 6.dp, vertical = 4.dp)
+                .then(if (!isSelected) Modifier.clickable { onSelectCue(cueListIndex) } else Modifier),
+            verticalArrangement = Arrangement.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val dotColor = when (cue.dubbingState) {
+                    is CueDubbingState.Succeeded -> JadeSecondary
+                    CueDubbingState.Processing, CueDubbingState.Queued -> AmberLight
+                    is CueDubbingState.Failed -> Color(0xFFFFB3BC)
+                    CueDubbingState.Idle -> Color(0x99FFFFFF)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+                Text(
+                    text = "#${cue.index}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp
+                    ),
+                    color = Color.White.copy(alpha = 0.9f),
+                    maxLines = 1
+                )
+                if (fitResult != null && cue.audioDurationMs > 0L && (fitResult.isAutoAccelerated || fitResult.isHardTrimmed)) {
+                    Text(
+                        text = if (fitResult.isHardTrimmed) "Cắt" else "${formatTrackSpeed(fitResult.effectiveSpeed)}x",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                        color = if (fitResult.isHardTrimmed) Color(0xFFFFCDD2) else Color(0xFFFFF3CD),
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Text(
+                text = cue.subtitleText,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp
+                ),
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(16.dp)
+                    .fillMaxHeight()
+                    .background(Color.White),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(2.5.dp)
+                        .height(18.dp)
+                        .background(Color(0xFF3A3D45), RoundedCornerShape(1.5.dp))
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(16.dp)
+                    .fillMaxHeight()
+                    .background(Color.White),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(2.5.dp)
+                        .height(18.dp)
+                        .background(Color(0xFF3A3D45), RoundedCornerShape(1.5.dp))
+                )
+            }
+        }
+    }
+
+    // 2. Stationary Hit-Box Overlay for Selected Cue (eliminates coordinate bounce while dragging)
+    if (isSelected) {
+        Box(
+            modifier = Modifier
+                .offset(x = anchorStartDp - 8.dp)
+                .width(anchorWidthDp + 16.dp)
+                .fillMaxHeight()
+        ) {
+            // Left handle hit box
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(28.dp)
+                    .fillMaxHeight()
+                    .pointerInput(cue.id, pxPerMs) {
+                        detectDragGestures(
+                            onDragStart = {
+                                isDraggingHandle = true
+                                currentOnDragActive(true)
+                                dragOriginStartMs = currentCue.startMs
+                                dragOriginEndMs = currentCue.endMs
+                                dragTotalPx = 0f
+                            },
+                            onDragEnd = {
+                                isDraggingHandle = false
+                                currentOnDragActive(false)
+                            },
+                            onDragCancel = {
+                                isDraggingHandle = false
+                                currentOnDragActive(false)
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                dragTotalPx += dragAmount.x
+                                val deltaMs = (dragTotalPx / pxPerMs).roundToLong()
+                                currentUpdateTiming(cueListIndex, dragOriginStartMs + deltaMs, dragOriginEndMs)
+                            }
+                        )
+                    }
+                    .testTag("timeline_left_trim_${cue.index}")
+            )
+
+            // Center body move hit box
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .width((anchorWidthDp - 24.dp).coerceAtLeast(12.dp))
+                    .fillMaxHeight()
+                    .clickable { onSelectCue(cueListIndex) }
+                    .pointerInput(cue.id, pxPerMs) {
+                        var lastAppliedDeltaMs = 0L
+                        detectDragGestures(
+                            onDragStart = {
+                                isDraggingHandle = true
+                                currentOnDragActive(true)
+                                dragTotalPx = 0f
+                                lastAppliedDeltaMs = 0L
+                            },
+                            onDragEnd = {
+                                isDraggingHandle = false
+                                currentOnDragActive(false)
+                            },
+                            onDragCancel = {
+                                isDraggingHandle = false
+                                currentOnDragActive(false)
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                dragTotalPx += dragAmount.x
+                                val totalDeltaMs = (dragTotalPx / pxPerMs).roundToLong()
+                                val stepDelta = totalDeltaMs - lastAppliedDeltaMs
+                                if (abs(stepDelta) >= 20L) {
+                                    lastAppliedDeltaMs = totalDeltaMs
+                                    currentShiftTiming(cueListIndex, stepDelta)
+                                }
+                            }
+                        )
+                    }
+            )
+
+            // Right handle hit box
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(28.dp)
+                    .fillMaxHeight()
+                    .pointerInput(cue.id, pxPerMs) {
+                        detectDragGestures(
+                            onDragStart = {
+                                isDraggingHandle = true
+                                currentOnDragActive(true)
+                                dragOriginStartMs = currentCue.startMs
+                                dragOriginEndMs = currentCue.endMs
+                                dragTotalPx = 0f
+                            },
+                            onDragEnd = {
+                                isDraggingHandle = false
+                                currentOnDragActive(false)
+                            },
+                            onDragCancel = {
+                                isDraggingHandle = false
+                                currentOnDragActive(false)
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                dragTotalPx += dragAmount.x
+                                val deltaMs = (dragTotalPx / pxPerMs).roundToLong()
+                                currentUpdateTiming(cueListIndex, dragOriginStartMs, dragOriginEndMs + deltaMs)
+                            }
+                        )
+                    }
+                    .testTag("timeline_right_trim_${cue.index}")
+            )
+        }
+    }
+}
+
+@Composable
 private fun CueTimingNudgePill(
     label: String,
     timeMs: Long,
@@ -855,7 +1095,7 @@ private fun CueTimingNudgePill(
             )
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(36.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(StudioSurfaceHighlight)
                     .clickable(onClick = onMinus),
@@ -866,7 +1106,7 @@ private fun CueTimingNudgePill(
             Spacer(Modifier.width(4.dp))
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(36.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(StudioSurfaceHighlight)
                     .clickable(onClick = onPlus),
@@ -887,4 +1127,8 @@ private fun hypotDist(a: Offset, b: Offset): Float {
 private fun formatTrackSpeed(speed: Float): String {
     val raw = String.format(Locale.US, "%.2f", speed)
     return raw.trimEnd('0').trimEnd('.')
+}
+
+private fun formatSec(ms: Long): String {
+    return String.format(Locale.US, "%.1fs", ms / 1000f)
 }

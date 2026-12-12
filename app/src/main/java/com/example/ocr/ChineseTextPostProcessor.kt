@@ -175,7 +175,7 @@ object ChineseTextPostProcessor {
             val representative = selectRepresentativeText(currentCluster)
             val sim = similarityRatio(representative, obs.normalizedText)
 
-            if (gapMs <= maxGapMs && sim >= config.similarityThreshold) {
+            if (gapMs <= maxGapMs && (sim >= config.similarityThreshold || isPartialContainment(representative, obs.normalizedText))) {
                 currentCluster.add(obs)
             } else {
                 clusters.add(mutableListOf(obs))
@@ -203,21 +203,46 @@ object ChineseTextPostProcessor {
 
         if (rawCues.isEmpty()) return emptyList()
 
-        val merged = mutableListOf<SubtitleCue>()
-        for (cue in rawCues) {
-            val prev = merged.lastOrNull()
+        // Drop brief 1-frame OCR glitch bridges sandwiched between two matching cues
+        val debridged = mutableListOf<SubtitleCue>()
+        var idx = 0
+        while (idx < rawCues.size) {
+            val prev = debridged.lastOrNull()
+            val curr = rawCues[idx]
+            val next = rawCues.getOrNull(idx + 1)
+            val currDuration = curr.endMs - curr.startMs
+            val maxBridgeWindowMs = maxOf(config.sampleIntervalMs * 4L, 1000L)
+
             if (prev != null &&
-                similarityRatio(prev.text, cue.text) >= 0.85f &&
-                (cue.startMs - prev.endMs) <= config.sampleIntervalMs + 220L
+                next != null &&
+                currDuration <= config.sampleIntervalMs * 2L &&
+                (next.startMs - prev.endMs) <= maxBridgeWindowMs &&
+                areDuplicateOrEchoCues(prev.text, next.text, gapMs = next.startMs - prev.endMs, sampleIntervalMs = config.sampleIntervalMs) &&
+                (countChineseChars(curr.text) <= 2 ||
+                    isPartialContainment(prev.text, curr.text) ||
+                    similarityRatio(prev.text, curr.text) >= 0.55f)
             ) {
-                val chosenText = if (countChineseChars(cue.text) > countChineseChars(prev.text)) {
-                    cue.text
-                } else {
-                    prev.text
-                }
+                // Absorb noisy bridge into surrounding cue span
+                val chosen = chooseRicherText(prev.text, next.text)
+                debridged[debridged.lastIndex] = prev.copy(
+                    endMs = max(prev.endMs, next.endMs),
+                    text = chosen
+                )
+                idx += 2
+                continue
+            }
+            debridged.add(curr)
+            idx++
+        }
+
+        val merged = mutableListOf<SubtitleCue>()
+        for (cue in debridged) {
+            val prev = merged.lastOrNull()
+            val gapMs = if (prev != null) cue.startMs - prev.endMs else Long.MAX_VALUE
+            if (prev != null && areDuplicateOrEchoCues(prev.text, cue.text, gapMs, config.sampleIntervalMs)) {
                 merged[merged.lastIndex] = prev.copy(
                     endMs = max(prev.endMs, cue.endMs),
-                    text = chosenText
+                    text = chooseRicherText(prev.text, cue.text)
                 )
             } else {
                 val safeStart = if (prev != null && cue.startMs < prev.endMs) {
@@ -231,7 +256,94 @@ object ChineseTextPostProcessor {
             }
         }
 
-        return merged.mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
+        return merged.mapIndexed { i, cue -> cue.copy(index = i + 1) }
+    }
+
+    private fun stripForCompare(text: String): String {
+        return text.replace(stripCompareRegex, "")
+    }
+
+    private fun chooseRicherText(a: String, b: String): String {
+        val hanziA = countChineseChars(a)
+        val hanziB = countChineseChars(b)
+        return when {
+            hanziB > hanziA -> b
+            hanziA > hanziB -> a
+            b.length > a.length -> b
+            else -> a
+        }
+    }
+
+    private fun isPartialContainment(a: String, b: String): Boolean {
+        val ca = stripForCompare(a)
+        val cb = stripForCompare(b)
+        if (ca.isEmpty() || cb.isEmpty()) return false
+        if (ca == cb) return true
+        val (shorter, longer) = if (ca.length <= cb.length) ca to cb else cb to ca
+        return shorter.length >= 2 &&
+            longer.contains(shorter) &&
+            (shorter.length.toFloat() / longer.length.toFloat()) >= 0.35f
+    }
+
+    private fun areDuplicateOrEchoCues(
+        a: String,
+        b: String,
+        gapMs: Long,
+        sampleIntervalMs: Long
+    ): Boolean {
+        val ca = stripForCompare(a)
+        val cb = stripForCompare(b)
+        if (ca.isEmpty() || cb.isEmpty()) return false
+
+        // Exact normalized Chinese text split by brief OCR dropout / blank frame
+        if (ca == cb && gapMs <= maxOf(sampleIntervalMs * 5L, 1250L)) {
+            return true
+        }
+
+        // High Levenshtein similarity across adjacent / nearby clusters
+        val sim = similarityRatio(ca, cb)
+        if (sim >= 0.78f && gapMs <= maxOf(sampleIntervalMs * 3L, 850L)) {
+            return true
+        }
+
+        // One cue is a partial fade-in/cut-off substring of the adjacent cue
+        val (shorter, longer) = if (ca.length <= cb.length) ca to cb else cb to ca
+        if (shorter.length >= 3 &&
+            longer.contains(shorter) &&
+            gapMs <= maxOf(sampleIntervalMs * 2L + 220L, 750L)
+        ) {
+            return true
+        }
+
+        // Shared ordered subsequence covers >= 76% of the shorter cue right next to it
+        val minLen = min(ca.length, cb.length)
+        if (minLen >= 4 && gapMs <= maxOf(sampleIntervalMs + 250L, 520L)) {
+            val lcs = longestCommonSubsequenceLength(ca, cb)
+            if (lcs.toFloat() / minLen.toFloat() >= 0.76f) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private fun longestCommonSubsequenceLength(s1: String, s2: String): Int {
+        val n = s1.length
+        val m = s2.length
+        val dp = IntArray(m + 1)
+        for (i in 1..n) {
+            var prevDiag = 0
+            for (j in 1..m) {
+                val temp = dp[j]
+                dp[j] = if (s1[i - 1] == s2[j - 1]) {
+                    prevDiag + 1
+                } else {
+                    max(dp[j], dp[j - 1])
+                }
+                prevDiag = temp
+            }
+        }
+        return dp[m]
     }
 
     private fun selectRepresentativeText(cluster: List<FrameObservation>): String {

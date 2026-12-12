@@ -537,6 +537,7 @@ fun HanSubApp(
                     AppTab.EDITOR -> {
                         VideoEditorScreen(
                             uiState = editorUiState,
+                            playheadMsFlow = editorViewModel.playheadMs,
                             videoPlayer = editorViewModel.videoPlayer,
                             studioHasVideo = uiState.videoUri != null,
                             studioCueCount = uiState.cues.size,
@@ -568,6 +569,7 @@ fun HanSubApp(
                             onTogglePlayPause = editorViewModel::togglePlayPause,
                             onSeekTo = editorViewModel::seekTo,
                             onStepTimeline = editorViewModel::stepTimeline,
+                            onTimelineZoomChange = editorViewModel::setTimelineZoomScale,
                             onSelectAndSeekCue = editorViewModel::selectAndSeekToCue,
                             onUpdateCueTiming = editorViewModel::updateCueTiming,
                             onShiftCueTiming = editorViewModel::shiftCueTiming,
@@ -610,6 +612,7 @@ fun HanSubApp(
                             onDeleteCustomText = editorViewModel::deleteCustomText,
                             onVideoSpeedChange = editorViewModel::setVideoSpeed,
                             onToggleMirror = editorViewModel::toggleMirror,
+                            onToggleAutoFitVoice = editorViewModel::setAutoFitVoiceToSlot,
                             onSelectFont = editorViewModel::selectFont,
                             onDeleteCustomFont = editorViewModel::deleteCustomFont,
                             onSelectTemplate = editorViewModel::selectTemplate,
@@ -767,16 +770,23 @@ fun HanSubApp(
     }
 
     if (showTranslateSheet && uiState.cues.isNotEmpty()) {
-        val promptText = remember(uiState.cues, uiState.selectedGenre, uiState.customTranslateNote) {
+        val promptText = remember(
+            uiState.cues,
+            uiState.selectedGenre,
+            uiState.customTranslateNote,
+            uiState.optimizeTranslateForTts
+        ) {
             viewModel.buildMasterPrompt()
         }
         TranslateMasterPromptSheet(
             cueCount = uiState.cues.size,
             selectedGenre = uiState.selectedGenre,
             customNote = uiState.customTranslateNote,
+            optimizeForTts = uiState.optimizeTranslateForTts,
             generatedPrompt = promptText,
             onSelectGenre = viewModel::selectGenre,
             onCustomNoteChange = viewModel::updateCustomTranslateNote,
+            onToggleOptimizeForTts = viewModel::toggleOptimizeTranslateForTts,
             onLaunchInAppChatGpt = { finalPrompt ->
                 showTranslateSheet = false
                 activeWebViewPrompt = finalPrompt

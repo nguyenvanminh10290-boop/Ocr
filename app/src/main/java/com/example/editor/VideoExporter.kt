@@ -208,6 +208,7 @@ object VideoExporter {
         dubbingAudioVolume: Float,
         videoSpeed: Float,
         isMirrored: Boolean,
+        autoFitVoiceToSlot: Boolean = true,
         onProgress: (Int) -> Unit
     ): Result<SavedMediaOutput> {
         val tempOutFile = File(context.cacheDir, "hansub_export_${System.currentTimeMillis()}.mp4")
@@ -227,6 +228,7 @@ object VideoExporter {
                 dubbingAudioVolume = dubbingAudioVolume,
                 videoSpeed = videoSpeed,
                 isMirrored = isMirrored,
+                autoFitVoiceToSlot = autoFitVoiceToSlot,
                 onProgress = onProgress
             )
             MediaSaveHelper.saveVideoFileToMediaStore(context, fileName, tempOutFile)
@@ -254,6 +256,7 @@ object VideoExporter {
         dubbingAudioVolume: Float,
         videoSpeed: Float,
         isMirrored: Boolean,
+        autoFitVoiceToSlot: Boolean = true,
         onProgress: (Int) -> Unit
     ): Result<SavedMediaOutput> {
         val tempOutFile = File(context.cacheDir, "hansub_export_${System.currentTimeMillis()}.mp4")
@@ -273,6 +276,7 @@ object VideoExporter {
                 dubbingAudioVolume = dubbingAudioVolume,
                 videoSpeed = videoSpeed,
                 isMirrored = isMirrored,
+                autoFitVoiceToSlot = autoFitVoiceToSlot,
                 onProgress = onProgress
             )
             val shareUri = withContext(Dispatchers.IO) {
@@ -310,11 +314,14 @@ object VideoExporter {
         dubbingAudioVolume: Float,
         videoSpeed: Float,
         isMirrored: Boolean,
+        autoFitVoiceToSlot: Boolean,
         onProgress: (Int) -> Unit
     ) {
         val safeSpeed = videoSpeed.coerceIn(0.5f, 2.0f)
         val typeface = FontLibraryManager.resolveAndroidTypeface(context, fontItem)
-        val sourceHasAudio = withContext(Dispatchers.IO) { detectHasAudioTrack(context, videoUri) }
+        val (sourceHasAudio, sourceVideoDurationMs) = withContext(Dispatchers.IO) {
+            probeVideoAudioAndDuration(context, videoUri)
+        }
         val keepVideoAudio = sourceHasAudio && originalAudioVolume > 0.02f
 
         val videoEffects = mutableListOf<Effect>()
@@ -376,7 +383,13 @@ object VideoExporter {
             .sortedBy { it.startMs }
 
         if (dubbedCues.isNotEmpty() && dubbingAudioVolume > 0.02f) {
-            val audioSeq = buildDubbingAudioSequence(dubbedCues, dubbingAudioVolume, safeSpeed)
+            val audioSeq = buildDubbingAudioSequence(
+                dubbedCues = dubbedCues,
+                dubbingVolume = dubbingAudioVolume,
+                videoSpeed = safeSpeed,
+                videoDurationMs = sourceVideoDurationMs,
+                autoFitVoiceToSlot = autoFitVoiceToSlot
+            )
             if (audioSeq != null) {
                 sequences.add(audioSeq)
             }
@@ -402,63 +415,90 @@ object VideoExporter {
     private fun buildDubbingAudioSequence(
         dubbedCues: List<EditorCueItem>,
         dubbingVolume: Float,
-        videoSpeed: Float
+        videoSpeed: Float,
+        videoDurationMs: Long,
+        autoFitVoiceToSlot: Boolean
     ): EditedMediaItemSequence? {
+        val validEntries = dubbedCues.mapNotNull { cue ->
+            val filePath = cue.localAudioPath ?: return@mapNotNull null
+            val file = File(filePath)
+            if (!file.exists() || file.length() == 0L) return@mapNotNull null
+            val rawMs = readAudioDurationUs(file) / 1000L
+            if (rawMs <= 0L) return@mapNotNull null
+            Triple(cue, file, rawMs)
+        }
+        if (validEntries.isEmpty()) return null
+
+        val rawDurationsMs = validEntries.associate { (cue, _, rawMs) -> cue.id to rawMs }
+        val fitsById = CueSlotFitCalculator.computeSequenceFits(
+            dubbedCues = validEntries.map { it.first },
+            rawDurationsMs = rawDurationsMs,
+            videoDurationMs = videoDurationMs,
+            videoSpeed = videoSpeed,
+            autoFitVoiceToSlot = autoFitVoiceToSlot
+        ).associateBy { it.cueId }
+
         val seqBuilder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
         var timelineCursorUs = 0L
         var addedCount = 0
 
-        for (cue in dubbedCues) {
-            val filePath = cue.localAudioPath ?: continue
-            val file = File(filePath)
-            if (!file.exists() || file.length() == 0L) continue
+        for ((cue, file, _) in validEntries) {
+            val fit = fitsById[cue.id] ?: continue
+            if (fit.shouldSkipPastVideoEnd) continue
 
-            val rawDurationUs = readAudioDurationUs(file)
-            if (rawDurationUs <= 0L) continue
-
-            // Align dubbing cue trigger time to sped-up video timeline
-            val targetStartUs = ((cue.startMs * 1000L) / videoSpeed).toLong().coerceAtLeast(0L)
+            val targetStartUs = (fit.targetStartOutputMs * 1000L).coerceAtLeast(0L)
             if (targetStartUs > timelineCursorUs) {
                 seqBuilder.addGap(targetStartUs - timelineCursorUs)
                 timelineCursorUs = targetStartUs
             }
 
-            val speechSpeed = cue.speechSpeed.coerceIn(0.75f, 1.6f)
+            val mediaItemBuilder = MediaItem.Builder().setUri(Uri.fromFile(file))
+            if (fit.clipEndSourceMs != null && fit.clipEndSourceMs > 0L) {
+                mediaItemBuilder.setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setEndPositionMs(fit.clipEndSourceMs)
+                        .build()
+                )
+            }
+
+            val effectiveSpeed = fit.effectiveSpeed
             val audioProcessors = mutableListOf<AudioProcessor>()
-            if (abs(speechSpeed - 1.0f) > 0.02f) {
-                audioProcessors.add(SonicAudioProcessor().apply { setSpeed(speechSpeed) })
+            if (abs(effectiveSpeed - 1.0f) > 0.02f) {
+                audioProcessors.add(SonicAudioProcessor().apply { setSpeed(effectiveSpeed) })
             }
             audioProcessors.addAll(buildGainProcessors(dubbingVolume))
 
-            val audioItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(file)))
+            val audioItem = EditedMediaItem.Builder(mediaItemBuilder.build())
                 .setRemoveVideo(true)
                 .setEffects(Effects(audioProcessors, emptyList()))
                 .build()
 
             seqBuilder.addItem(audioItem)
-            val scaledDurationUs = (rawDurationUs / speechSpeed).toLong().coerceAtLeast(50_000L)
-            timelineCursorUs += scaledDurationUs
+            val addedDurationUs = (fit.expectedOutputDurationMs * 1000L).coerceAtLeast(50_000L)
+            timelineCursorUs += addedDurationUs
             addedCount++
         }
 
         return if (addedCount > 0) seqBuilder.build() else null
     }
 
-    private fun detectHasAudioTrack(context: Context, videoUri: Uri): Boolean {
+    private fun probeVideoAudioAndDuration(context: Context, videoUri: Uri): Pair<Boolean, Long> {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, videoUri)
-            val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
-            hasAudio.equals("yes", ignoreCase = true) || hasAudio == "1"
+            val hasAudioStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+            val hasAudio = hasAudioStr.equals("yes", ignoreCase = true) || hasAudioStr == "1"
+            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            hasAudio to durMs
         } catch (_: Exception) {
-            // Fall back safely to true if probe is unavailable on OEM extractor
-            true
+            true to 0L
         } finally {
             runCatching { retriever.release() }
         }
     }
 
-    private fun readAudioDurationUs(file: File): Long {
+    fun readAudioDurationUs(file: File): Long {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)

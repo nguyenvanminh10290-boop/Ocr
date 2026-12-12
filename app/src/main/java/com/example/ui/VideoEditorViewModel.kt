@@ -16,6 +16,7 @@ import com.example.data.HanSubDatabase
 import com.example.data.SubtitleProjectRepository
 import com.example.editor.BlurOverlayConfig
 import com.example.editor.CapCutTemplates
+import com.example.editor.CueSlotFitCalculator
 import com.example.editor.CustomTextItem
 import com.example.editor.EditorCueItem
 import com.example.editor.EditorFontItem
@@ -79,6 +80,8 @@ data class VideoEditorUiState(
     val selectedCustomTextId: String? = null,
     val videoSpeed: Float = 1.0f,
     val isMirrored: Boolean = false,
+    val autoFitVoiceToSlot: Boolean = true,
+    val timelineZoomScale: Float = 1.75f,
     val voicesState: VoicesLoadState = VoicesLoadState.Loading,
     val globalVoiceId: String? = null,
     val voiceApplyScope: VoiceApplyScope = VoiceApplyScope.SELECTED_CUE,
@@ -136,6 +139,7 @@ class VideoEditorCoordinator(
     private val ttsRepository: TtsRepository,
     private val pollingConfig: TtsPollingConfig = TtsPollingConfig(),
     private val cacheDirProvider: () -> File? = { null },
+    private val audioDurationProvider: suspend (File) -> Long = { 0L },
     private val onPlayCueClip: (audioSource: String, speed: Float) -> Unit = { _, _ -> },
     private val onUpdateDubbingPlaybackSpeed: (speed: Float) -> Unit = {},
     private val onUpdateVideoPlaybackSpeed: (speed: Float) -> Unit = {}
@@ -211,7 +215,8 @@ class VideoEditorCoordinator(
                     subtitleText = subtitleText,
                     dubbingState = if (textChanged) CueDubbingState.Idle else prev.dubbingState,
                     audioUrl = if (textChanged) null else prev.audioUrl,
-                    localAudioPath = if (textChanged) null else prev.localAudioPath
+                    localAudioPath = if (textChanged) null else prev.localAudioPath,
+                    audioDurationMs = if (textChanged) 0L else prev.audioDurationMs
                 )
             } else {
                 EditorCueItem.fromSubtitleCue(
@@ -285,7 +290,8 @@ class VideoEditorCoordinator(
                 subtitleText = newText,
                 dubbingState = if (newText.trim() != prev.subtitleText.trim()) CueDubbingState.Idle else prev.dubbingState,
                 audioUrl = if (newText.trim() != prev.subtitleText.trim()) null else prev.audioUrl,
-                localAudioPath = if (newText.trim() != prev.subtitleText.trim()) null else prev.localAudioPath
+                localAudioPath = if (newText.trim() != prev.subtitleText.trim()) null else prev.localAudioPath,
+                audioDurationMs = if (newText.trim() != prev.subtitleText.trim()) 0L else prev.audioDurationMs
             )
             state.copy(cues = mutable)
         }
@@ -503,6 +509,15 @@ class VideoEditorCoordinator(
         _uiState.update { it.copy(isMirrored = !it.isMirrored) }
     }
 
+    fun setAutoFitVoiceToSlot(enabled: Boolean) {
+        _uiState.update { it.copy(autoFitVoiceToSlot = enabled) }
+    }
+
+    fun setTimelineZoomScale(scale: Float) {
+        val clamped = ((scale.coerceIn(0.75f, 4.0f) * 20f).roundToInt() / 20f)
+        _uiState.update { it.copy(timelineZoomScale = clamped) }
+    }
+
     fun selectFont(fontId: String) {
         _uiState.update { it.copy(selectedFontId = fontId) }
     }
@@ -580,7 +595,8 @@ class VideoEditorCoordinator(
                             voiceName = voice.name,
                             dubbingState = if (voiceChanged) CueDubbingState.Idle else cue.dubbingState,
                             audioUrl = if (voiceChanged) null else cue.audioUrl,
-                            localAudioPath = if (voiceChanged) null else cue.localAudioPath
+                            localAudioPath = if (voiceChanged) null else cue.localAudioPath,
+                            audioDurationMs = if (voiceChanged) 0L else cue.audioDurationMs
                         )
                     }
                     current.copy(
@@ -605,7 +621,8 @@ class VideoEditorCoordinator(
                         voiceName = voice.name,
                         dubbingState = if (voiceChanged) CueDubbingState.Idle else prev.dubbingState,
                         audioUrl = if (voiceChanged) null else prev.audioUrl,
-                        localAudioPath = if (voiceChanged) null else prev.localAudioPath
+                        localAudioPath = if (voiceChanged) null else prev.localAudioPath,
+                        audioDurationMs = if (voiceChanged) 0L else prev.audioDurationMs
                     )
                     current.copy(
                         cues = mutable,
@@ -909,11 +926,17 @@ class VideoEditorCoordinator(
                             val outFile = File(File(baseDir, "editor_tts"), "cue_${cue.index}_$jobId.mp3")
                             ttsRepository.downloadAudioToFile(url, outFile).getOrNull()
                         }
+                        val measuredDurationMs = if (cachedFile != null) {
+                            runCatching { audioDurationProvider(cachedFile) }.getOrDefault(0L)
+                        } else {
+                            0L
+                        }
                         updateCueDubbing(
                             cueIndex,
                             CueDubbingState.Succeeded(url, cachedFile?.absolutePath),
                             audioUrl = url,
-                            localPath = cachedFile?.absolutePath
+                            localPath = cachedFile?.absolutePath,
+                            audioDurationMs = measuredDurationMs
                         )
                         return
                     }
@@ -954,7 +977,8 @@ class VideoEditorCoordinator(
         cueIndex: Int,
         state: CueDubbingState,
         audioUrl: String?,
-        localPath: String?
+        localPath: String?,
+        audioDurationMs: Long = 0L
     ) {
         _uiState.update { current ->
             if (cueIndex !in current.cues.indices) return@update current
@@ -962,7 +986,8 @@ class VideoEditorCoordinator(
             mutable[cueIndex] = mutable[cueIndex].copy(
                 dubbingState = state,
                 audioUrl = audioUrl,
-                localAudioPath = localPath
+                localAudioPath = localPath,
+                audioDurationMs = audioDurationMs
             )
             current.copy(cues = mutable)
         }
@@ -1047,9 +1072,14 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
         scope = viewModelScope,
         ttsRepository = ttsRepository,
         cacheDirProvider = { appContext.cacheDir },
+        audioDurationProvider = { file ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                VideoExporter.readAudioDurationUs(file) / 1000L
+            }
+        },
         onPlayCueClip = { source, speed -> playDubbingClipInternal(source, speed) },
         onUpdateDubbingPlaybackSpeed = { speed ->
-            dubbingPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.75f, 1.6f))
+            dubbingPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.6f, 2.0f))
         },
         onUpdateVideoPlaybackSpeed = { speed ->
             videoPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 2.0f))
@@ -1058,9 +1088,13 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
 
     val uiState: StateFlow<VideoEditorUiState> = coordinator.uiState
 
+    private val _playheadMs = MutableStateFlow(0L)
+    val playheadMs: StateFlow<Long> = _playheadMs.asStateFlow()
+
     private var positionSyncJob: Job? = null
     private var exportJob: Job? = null
     private var lastSyncedCueId: String? = null
+    private var lastSyncedDeadlineSourceMs: Long = Long.MAX_VALUE
 
     init {
         coordinator.setInitialFonts(FontLibraryManager.loadAllFonts(appContext))
@@ -1071,8 +1105,12 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 coordinator.updateVideoPlaybackState(isPlaying = isPlaying)
                 if (!isPlaying) {
+                    val pos = videoPlayer.currentPosition.coerceAtLeast(0L)
+                    _playheadMs.value = pos
+                    coordinator.updateVideoPlaybackState(positionMs = pos)
                     dubbingPlayer.pause()
                     lastSyncedCueId = null
+                    lastSyncedDeadlineSourceMs = Long.MAX_VALUE
                 }
             }
 
@@ -1082,6 +1120,7 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
                 } else if (playbackState == Player.STATE_ENDED) {
                     dubbingPlayer.pause()
                     lastSyncedCueId = null
+                    lastSyncedDeadlineSourceMs = Long.MAX_VALUE
                 }
             }
 
@@ -1093,25 +1132,55 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
         positionSyncJob = viewModelScope.launch {
             while (isActive) {
                 val state = coordinator.uiState.value
-                if (state.videoUri != null) {
+                if (state.videoUri != null && videoPlayer.isPlaying) {
                     val pos = videoPlayer.currentPosition.coerceAtLeast(0L)
-                    if (pos != state.currentPositionMs) {
-                        coordinator.updateVideoPlaybackState(positionMs = pos)
+                    if (pos != _playheadMs.value) {
+                        _playheadMs.value = pos
                     }
-                    if (videoPlayer.isPlaying && state.voiceoverSyncEnabled) {
-                        val activeCue = state.cues.firstOrNull { pos in it.startMs..it.endMs }
-                        if (activeCue != null && activeCue.id != lastSyncedCueId) {
-                            lastSyncedCueId = activeCue.id
-                            val audioSrc = activeCue.localAudioPath ?: activeCue.audioUrl
-                            if (audioSrc != null) {
-                                playDubbingClipInternal(audioSrc, activeCue.speechSpeed)
-                            }
-                        } else if (activeCue == null) {
+                    if (state.voiceoverSyncEnabled) {
+                        if (state.durationMs > 0L && pos >= state.durationMs - 40L) {
+                            if (dubbingPlayer.isPlaying) dubbingPlayer.pause()
                             lastSyncedCueId = null
+                            lastSyncedDeadlineSourceMs = Long.MAX_VALUE
+                        } else {
+                            val activeCue = state.cues.firstOrNull { pos in it.startMs..it.endMs }
+                            if (activeCue != null && activeCue.id != lastSyncedCueId) {
+                                lastSyncedCueId = activeCue.id
+                                val fit = CueSlotFitCalculator.computeFitForCue(
+                                    cues = state.cues,
+                                    cueId = activeCue.id,
+                                    videoDurationMs = state.durationMs,
+                                    videoSpeed = state.videoSpeed,
+                                    autoFitVoiceToSlot = state.autoFitVoiceToSlot
+                                )
+                                if (fit != null && fit.shouldSkipPastVideoEnd) {
+                                    dubbingPlayer.pause()
+                                    lastSyncedDeadlineSourceMs = Long.MAX_VALUE
+                                } else {
+                                    val audioSrc = activeCue.localAudioPath ?: activeCue.audioUrl
+                                    if (audioSrc != null) {
+                                        val effectiveBaseSpeed = fit?.effectiveSpeed ?: activeCue.speechSpeed
+                                        val previewSpeed = (effectiveBaseSpeed * state.videoSpeed).coerceIn(0.6f, 2.0f)
+                                        val slotOutputMs = fit?.availableSlotOutputMs ?: (activeCue.endMs - activeCue.startMs)
+                                        val deadlineSourceMs = activeCue.startMs + (slotOutputMs * state.videoSpeed).roundToLong()
+                                        lastSyncedDeadlineSourceMs = if (state.autoFitVoiceToSlot) {
+                                            minOf(deadlineSourceMs, state.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE)
+                                        } else {
+                                            state.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                        }
+                                        playDubbingClipInternal(audioSrc, previewSpeed)
+                                    }
+                                }
+                            } else if (activeCue == null) {
+                                lastSyncedCueId = null
+                                if (dubbingPlayer.isPlaying && pos >= lastSyncedDeadlineSourceMs) {
+                                    dubbingPlayer.pause()
+                                }
+                            }
                         }
                     }
                 }
-                delay(65L)
+                delay(50L)
             }
         }
     }
@@ -1119,7 +1188,7 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
     private fun playDubbingClipInternal(source: String, speed: Float) {
         val uri = if (source.startsWith("/")) Uri.fromFile(File(source)) else Uri.parse(source)
         dubbingPlayer.volume = coordinator.uiState.value.dubbingAudioVolume
-        dubbingPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.75f, 1.6f))
+        dubbingPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.6f, 2.0f))
         dubbingPlayer.setMediaItem(MediaItem.fromUri(uri))
         dubbingPlayer.prepare()
         dubbingPlayer.playWhenReady = true
@@ -1230,8 +1299,10 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
         val maxDur = coordinator.uiState.value.durationMs.coerceAtLeast(videoPlayer.duration.coerceAtLeast(0L))
         val target = if (maxDur > 0L) positionMs.coerceIn(0L, maxDur) else positionMs.coerceAtLeast(0L)
         lastSyncedCueId = null
+        lastSyncedDeadlineSourceMs = Long.MAX_VALUE
         dubbingPlayer.pause()
         videoPlayer.seekTo(target)
+        _playheadMs.value = target
         coordinator.updateVideoPlaybackState(positionMs = target)
     }
 
@@ -1298,6 +1369,8 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
     fun setVideoSpeed(speed: Float) = coordinator.setVideoSpeed(speed)
     fun toggleMirror() = coordinator.toggleMirror()
     fun setMirrored(mirrored: Boolean) = coordinator.setMirrored(mirrored)
+    fun setAutoFitVoiceToSlot(enabled: Boolean) = coordinator.setAutoFitVoiceToSlot(enabled)
+    fun setTimelineZoomScale(scale: Float) = coordinator.setTimelineZoomScale(scale)
     fun selectFont(fontId: String) = coordinator.selectFont(fontId)
     fun selectTemplate(template: SubtitleStyleTemplate) = coordinator.selectTemplate(template)
     fun setCustomTextColor(colorArgb: Int?) = coordinator.setCustomTextColor(colorArgb)
@@ -1360,6 +1433,7 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
                 dubbingAudioVolume = state.dubbingAudioVolume,
                 videoSpeed = state.videoSpeed,
                 isMirrored = state.isMirrored,
+                autoFitVoiceToSlot = state.autoFitVoiceToSlot,
                 onProgress = { pct ->
                     coordinator.setExportState(VideoExportState.Exporting(pct))
                 }
@@ -1415,6 +1489,7 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
                 dubbingAudioVolume = state.dubbingAudioVolume,
                 videoSpeed = state.videoSpeed,
                 isMirrored = state.isMirrored,
+                autoFitVoiceToSlot = state.autoFitVoiceToSlot,
                 onProgress = { pct ->
                     coordinator.setExportState(VideoExportState.Exporting(pct))
                 }

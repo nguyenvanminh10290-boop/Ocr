@@ -38,6 +38,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -75,9 +77,11 @@ fun TranslateMasterPromptSheet(
     cueCount: Int,
     selectedGenre: ShortGenrePreset,
     customNote: String,
+    optimizeForTts: Boolean,
     generatedPrompt: String,
     onSelectGenre: (ShortGenrePreset) -> Unit,
     onCustomNoteChange: (String) -> Unit,
+    onToggleOptimizeForTts: (Boolean) -> Unit,
     onLaunchInAppChatGpt: (String) -> Unit,
     onApplyTranslation: (String) -> Boolean,
     onNotify: (String) -> Unit,
@@ -181,6 +185,48 @@ fun TranslateMasterPromptSheet(
                         .fillMaxWidth()
                         .testTag("custom_translate_note_input")
                 )
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (optimizeForTts) JadeContainer.copy(alpha = 0.45f) else StudioSurface,
+                    border = BorderStroke(1.dp, if (optimizeForTts) JadeSecondary.copy(alpha = 0.6f) else StudioOutline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Tối ưu lời dịch cho Lồng tiếng AI (TTS)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (optimizeForTts) JadeSecondary else TextPrimary
+                            )
+                            Text(
+                                text = "Gửi kèm giới hạn giây & chữ từng câu để tiếng Việt ngắn gọn, không bị giãn đẩy câu sau.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = optimizeForTts,
+                            onCheckedChange = onToggleOptimizeForTts,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = ObsidianBg,
+                                checkedTrackColor = JadeSecondary
+                            ),
+                            modifier = Modifier.testTag("toggle_tts_optimize_prompt")
+                        )
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

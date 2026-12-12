@@ -79,7 +79,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
+import kotlinx.coroutines.flow.StateFlow
 import androidx.media3.ui.compose.ContentFrame
 import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import com.example.editor.CustomTextItem
@@ -115,6 +117,7 @@ import kotlin.math.roundToInt
 @Composable
 fun VideoEditorScreen(
     uiState: VideoEditorUiState,
+    playheadMsFlow: StateFlow<Long>,
     videoPlayer: Player,
     studioHasVideo: Boolean,
     studioCueCount: Int,
@@ -125,6 +128,7 @@ fun VideoEditorScreen(
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onStepTimeline: (Long) -> Unit,
+    onTimelineZoomChange: (Float) -> Unit,
     onSelectAndSeekCue: (Int) -> Unit,
     onUpdateCueTiming: (Int, Long, Long) -> Unit,
     onShiftCueTiming: (Int, Long) -> Unit,
@@ -144,6 +148,7 @@ fun VideoEditorScreen(
     onDeleteCustomText: (String) -> Unit,
     onVideoSpeedChange: (Float) -> Unit,
     onToggleMirror: () -> Unit,
+    onToggleAutoFitVoice: (Boolean) -> Unit,
     onSelectFont: (String) -> Unit,
     onDeleteCustomFont: (EditorFontItem) -> Unit,
     onSelectTemplate: (SubtitleStyleTemplate) -> Unit,
@@ -212,6 +217,7 @@ fun VideoEditorScreen(
                     )
                     EditorStageAndTimelineSection(
                         uiState = uiState,
+                        playheadMsFlow = playheadMsFlow,
                         videoPlayer = videoPlayer,
                         onUpdatePosition = onUpdatePosition,
                         onUpdateBlurRegion = onUpdateBlurRegion,
@@ -220,6 +226,7 @@ fun VideoEditorScreen(
                         onTogglePlayPause = onTogglePlayPause,
                         onSeekTo = onSeekTo,
                         onStepTimeline = onStepTimeline,
+                        onTimelineZoomChange = onTimelineZoomChange,
                         onSelectAndSeekCue = onSelectAndSeekCue,
                         onUpdateCueTiming = onUpdateCueTiming,
                         onShiftCueTiming = onShiftCueTiming,
@@ -269,6 +276,7 @@ fun VideoEditorScreen(
                                 onDeleteCustomText = onDeleteCustomText,
                                 onVideoSpeedChange = onVideoSpeedChange,
                                 onToggleMirror = onToggleMirror,
+                                onToggleAutoFitVoice = onToggleAutoFitVoice,
                                 onSelectFont = onSelectFont,
                                 onImportTtfFont = onImportTtfFont,
                                 onDeleteCustomFont = onDeleteCustomFont,
@@ -323,6 +331,7 @@ fun VideoEditorScreen(
 
                 EditorStageAndTimelineSection(
                     uiState = uiState,
+                    playheadMsFlow = playheadMsFlow,
                     videoPlayer = videoPlayer,
                     onUpdatePosition = onUpdatePosition,
                     onUpdateBlurRegion = onUpdateBlurRegion,
@@ -331,6 +340,7 @@ fun VideoEditorScreen(
                     onTogglePlayPause = onTogglePlayPause,
                     onSeekTo = onSeekTo,
                     onStepTimeline = onStepTimeline,
+                    onTimelineZoomChange = onTimelineZoomChange,
                     onSelectAndSeekCue = onSelectAndSeekCue,
                     onUpdateCueTiming = onUpdateCueTiming,
                     onShiftCueTiming = onShiftCueTiming,
@@ -367,6 +377,7 @@ fun VideoEditorScreen(
                             onDeleteCustomText = onDeleteCustomText,
                             onVideoSpeedChange = onVideoSpeedChange,
                             onToggleMirror = onToggleMirror,
+                            onToggleAutoFitVoice = onToggleAutoFitVoice,
                             onSelectFont = onSelectFont,
                             onImportTtfFont = onImportTtfFont,
                             onDeleteCustomFont = onDeleteCustomFont,
@@ -649,6 +660,7 @@ private fun EditorTopActionBar(
 @Composable
 private fun EditorStageAndTimelineSection(
     uiState: VideoEditorUiState,
+    playheadMsFlow: StateFlow<Long>,
     videoPlayer: Player,
     onUpdatePosition: (SubtitlePosition) -> Unit,
     onUpdateBlurRegion: (SubtitleRoi) -> Unit,
@@ -657,6 +669,7 @@ private fun EditorStageAndTimelineSection(
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onStepTimeline: (Long) -> Unit,
+    onTimelineZoomChange: (Float) -> Unit,
     onSelectAndSeekCue: (Int) -> Unit,
     onUpdateCueTiming: (Int, Long, Long) -> Unit,
     onShiftCueTiming: (Int, Long) -> Unit,
@@ -664,7 +677,6 @@ private fun EditorStageAndTimelineSection(
     onRetrySingleCue: (Int) -> Unit
 ) {
     val context = LocalContext.current
-    val previewCue = uiState.activeTimelineCue ?: uiState.selectedCue
     val fontFamily = remember(uiState.selectedFont.id, uiState.selectedFont.customFilePath) {
         FontLibraryManager.resolveComposeFontFamily(context, uiState.selectedFont)
     }
@@ -723,122 +735,49 @@ private fun EditorStageAndTimelineSection(
                             .testTag("editor_blur_stage_overlay")
                     )
 
-                    // Custom free-form text overlays
-                    StageCustomTextOverlayLayer(
-                        activeItems = uiState.activeCustomTextsAtPlayhead,
-                        selectedCustomTextId = uiState.selectedCustomTextId,
+                    // Dynamic playhead-driven stage overlays isolated from parent recomposition
+                    StageLiveDynamicOverlays(
+                        uiState = uiState,
+                        playheadMsFlow = playheadMsFlow,
                         fontFamily = fontFamily,
-                        editable = uiState.activeToolTab == EditorToolTab.BLUR_AND_TEXT,
                         onSelectCustomText = onSelectCustomText,
                         onUpdateCustomTextPosition = onUpdateCustomTextPosition,
+                        onUpdatePosition = onUpdatePosition,
                         modifier = Modifier.fillMaxSize()
                     )
-
-                    // Main Subtitle Layer (active cue on stage)
-                    DraggableCapCutSubtitleLayer(
-                        subtitleText = previewCue?.subtitleText.orEmpty(),
-                        position = uiState.subtitlePosition,
-                        template = uiState.selectedTemplate,
-                        textColorOverrideArgb = uiState.customTextColorArgb,
-                        fontFamily = fontFamily,
-                        onPositionChange = onUpdatePosition,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .testTag("editor_subtitle_stage_overlay")
-                    )
                 }
             }
 
-            // 2. CapCut Transport Bar
-            val safeDuration = uiState.durationMs.coerceAtLeast(1L)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(StudioSurface)
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            ) {
-                Slider(
-                    value = (uiState.currentPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f),
-                    onValueChange = { fraction -> onSeekTo((fraction * safeDuration).toLong()) },
-                    enabled = uiState.durationMs > 0L,
-                    colors = SliderDefaults.colors(
-                        thumbColor = AmberPrimary,
-                        activeTrackColor = AmberPrimary,
-                        inactiveTrackColor = StudioOutline
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("editor_timeline_slider")
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "${SrtFormatter.formatCompactTime(uiState.currentPositionMs)} / ${SrtFormatter.formatCompactTime(uiState.durationMs)}",
-                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = TextSecondary
-                    )
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        IconButton(
-                            onClick = { onStepTimeline(-500L) },
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(Icons.Default.Replay5, contentDescription = "Lùi 0.5s", tint = TextPrimary)
-                        }
-
-                        FilledTonalIconButton(
-                            onClick = onTogglePlayPause,
-                            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = AmberPrimary,
-                                contentColor = TextPrimary
-                            ),
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("editor_play_pause_button")
-                        ) {
-                            Icon(
-                                imageVector = if (uiState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = "Phát hoặc tạm dừng"
-                            )
-                        }
-
-                        IconButton(
-                            onClick = { onStepTimeline(500L) },
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(Icons.Default.Forward5, contentDescription = "Tua 0.5s", tint = TextPrimary)
-                        }
-                    }
-
-                    Text(
-                        text = "${uiState.synthesizedCueCount}/${uiState.cues.size} giọng",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (uiState.failedCueCount > 0) RoseError else JadeSecondary
-                    )
-                }
-            }
+            // 2. CapCut Transport Bar (isolated playhead observer)
+            EditorTransportBar(
+                playheadMsFlow = playheadMsFlow,
+                durationMs = uiState.durationMs,
+                isPlaying = uiState.isPlaying,
+                synthesizedCueCount = uiState.synthesizedCueCount,
+                totalCueCount = uiState.cues.size,
+                failedCueCount = uiState.failedCueCount,
+                onSeekTo = onSeekTo,
+                onStepTimeline = onStepTimeline,
+                onTogglePlayPause = onTogglePlayPause
+            )
         }
     }
 
-    // 3. Proportional CapCut Multi-Track Timeline
+    // 3. Proportional CapCut Multi-Track Timeline (does NOT recompose per frame during playback)
     CapCutMultiTrackTimeline(
         cues = uiState.cues,
         customTexts = uiState.customTexts,
         selectedCueIndex = uiState.selectedCueIndex,
         selectedCustomTextId = uiState.selectedCustomTextId,
-        currentPositionMs = uiState.currentPositionMs,
+        playheadMsFlow = playheadMsFlow,
         durationMs = uiState.durationMs,
         videoSpeed = uiState.videoSpeed,
         isMirrored = uiState.isMirrored,
+        autoFitVoiceToSlot = uiState.autoFitVoiceToSlot,
+        timelineZoomScale = uiState.timelineZoomScale,
         failedCueCount = uiState.failedCueCount,
         isSynthesizingBatch = uiState.isSynthesizingBatch,
+        onTimelineZoomChange = onTimelineZoomChange,
         onSeekTo = onSeekTo,
         onSelectCue = onSelectAndSeekCue,
         onUpdateCueTiming = onUpdateCueTiming,
@@ -847,6 +786,138 @@ private fun EditorStageAndTimelineSection(
         onRetryFailedCues = onRetryFailedCues,
         onRetrySingleCue = onRetrySingleCue
     )
+}
+
+@Composable
+private fun StageLiveDynamicOverlays(
+    uiState: VideoEditorUiState,
+    playheadMsFlow: StateFlow<Long>,
+    fontFamily: androidx.compose.ui.text.font.FontFamily,
+    onSelectCustomText: (String) -> Unit,
+    onUpdateCustomTextPosition: (String, SubtitlePosition) -> Unit,
+    onUpdatePosition: (SubtitlePosition) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val livePosMs by playheadMsFlow.collectAsStateWithLifecycle()
+    val previewCue = remember(uiState.cues, uiState.selectedCueIndex, livePosMs) {
+        uiState.cues.firstOrNull { livePosMs in it.startMs..it.endMs } ?: uiState.selectedCue
+    }
+    val activeCustomTexts = remember(uiState.customTexts, livePosMs) {
+        uiState.customTexts.filter { livePosMs in it.startMs..it.endMs && it.text.isNotBlank() }
+    }
+
+    Box(modifier = modifier) {
+        StageCustomTextOverlayLayer(
+            activeItems = activeCustomTexts,
+            selectedCustomTextId = uiState.selectedCustomTextId,
+            fontFamily = fontFamily,
+            editable = uiState.activeToolTab == EditorToolTab.BLUR_AND_TEXT,
+            onSelectCustomText = onSelectCustomText,
+            onUpdateCustomTextPosition = onUpdateCustomTextPosition,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        DraggableCapCutSubtitleLayer(
+            subtitleText = previewCue?.subtitleText.orEmpty(),
+            position = uiState.subtitlePosition,
+            template = uiState.selectedTemplate,
+            textColorOverrideArgb = uiState.customTextColorArgb,
+            fontFamily = fontFamily,
+            onPositionChange = onUpdatePosition,
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("editor_subtitle_stage_overlay")
+        )
+    }
+}
+
+@Composable
+private fun EditorTransportBar(
+    playheadMsFlow: StateFlow<Long>,
+    durationMs: Long,
+    isPlaying: Boolean,
+    synthesizedCueCount: Int,
+    totalCueCount: Int,
+    failedCueCount: Int,
+    onSeekTo: (Long) -> Unit,
+    onStepTimeline: (Long) -> Unit,
+    onTogglePlayPause: () -> Unit
+) {
+    val livePosMs by playheadMsFlow.collectAsStateWithLifecycle()
+    val safeDuration = durationMs.coerceAtLeast(1L)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(StudioSurface)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Slider(
+            value = (livePosMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f),
+            onValueChange = { fraction -> onSeekTo((fraction * safeDuration).toLong()) },
+            enabled = durationMs > 0L,
+            colors = SliderDefaults.colors(
+                thumbColor = AmberPrimary,
+                activeTrackColor = AmberPrimary,
+                inactiveTrackColor = StudioOutline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("editor_timeline_slider")
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "${SrtFormatter.formatCompactTime(livePosMs)} / ${SrtFormatter.formatCompactTime(durationMs)}",
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                color = TextSecondary
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                IconButton(
+                    onClick = { onStepTimeline(-500L) },
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(Icons.Default.Replay5, contentDescription = "Lùi 0.5s", tint = TextPrimary)
+                }
+
+                FilledTonalIconButton(
+                    onClick = onTogglePlayPause,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = AmberPrimary,
+                        contentColor = TextPrimary
+                    ),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("editor_play_pause_button")
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = "Phát hoặc tạm dừng"
+                    )
+                }
+
+                IconButton(
+                    onClick = { onStepTimeline(500L) },
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(Icons.Default.Forward5, contentDescription = "Tua 0.5s", tint = TextPrimary)
+                }
+            }
+
+            Text(
+                text = "$synthesizedCueCount/$totalCueCount giọng",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (failedCueCount > 0) RoseError else JadeSecondary
+            )
+        }
+    }
 }
 
 @Composable
@@ -1030,6 +1101,7 @@ private fun ActiveEditorToolContent(
     onDeleteCustomText: (String) -> Unit,
     onVideoSpeedChange: (Float) -> Unit,
     onToggleMirror: () -> Unit,
+    onToggleAutoFitVoice: (Boolean) -> Unit,
     onSelectFont: (String) -> Unit,
     onImportTtfFont: () -> Unit,
     onDeleteCustomFont: (EditorFontItem) -> Unit,
@@ -1126,7 +1198,8 @@ private fun ActiveEditorToolContent(
                 onRetrySingleCue = onRetrySingleCue,
                 onSynthesizeAllCues = onSynthesizeAllCues,
                 onCancelSynthesis = onCancelSynthesis,
-                onPlayCueAudio = onPlayCueAudio
+                onPlayCueAudio = onPlayCueAudio,
+                onToggleAutoFitVoice = onToggleAutoFitVoice
             )
         }
 
@@ -1136,6 +1209,7 @@ private fun ActiveEditorToolContent(
                 onOriginalVolumeChange = onOriginalVolumeChange,
                 onDubbingVolumeChange = onDubbingVolumeChange,
                 onToggleVoiceSync = onToggleVoiceSync,
+                onToggleAutoFitVoice = onToggleAutoFitVoice,
                 onExportToMediaStore = onExportToMediaStore,
                 onExportToSaf = onExportToSaf,
                 onShareExportedVideo = onShareExportedVideo,

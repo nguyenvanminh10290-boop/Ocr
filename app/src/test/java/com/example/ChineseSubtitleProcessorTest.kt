@@ -135,4 +135,76 @@ class ChineseSubtitleProcessorTest {
         assertEquals(0.1f, coded90.top, 0.001f)
         assertEquals(0.9f, coded90.bottom, 0.001f)
     }
+
+    @Test
+    fun consolidateCollapsesRepeatedIdenticalCuesSplitByBlankFrames() {
+        val config = OcrScanConfig(sampleIntervalMs = 250L, minCueDurationMs = 150L)
+        val observations = listOf(
+            FrameObservation(1000L, "国产豪车的天花板", "国产豪车的天花板"),
+            FrameObservation(1250L, "国产豪车的天花板", "国产豪车的天花板"),
+            // Brief blank / occluded frame gap (~600ms) followed by same subtitle
+            FrameObservation(2000L, "国产豪车的天花板", "国产豪车的天花板"),
+            FrameObservation(2250L, "国产豪车的天花板", "国产豪车的天花板"),
+            // Distinct cue well separated in time
+            FrameObservation(4500L, "这才是真正的奢华", "这才是真正的奢华"),
+            FrameObservation(4750L, "这才是真正的奢华", "这才是真正的奢华")
+        )
+
+        val cues = ChineseTextPostProcessor.consolidateFrameObservations(observations, config)
+        assertEquals(2, cues.size)
+        assertEquals("国产豪车的天花板", cues[0].text)
+        assertEquals(1000L, cues[0].startMs)
+        assertEquals(2500L, cues[0].endMs)
+        assertEquals("这才是真正的奢华", cues[1].text)
+    }
+
+    @Test
+    fun consolidateMergesProgressiveRevealAndAbsorbsOneFrameNoiseBridge() {
+        val config = OcrScanConfig(sampleIntervalMs = 250L, minCueDurationMs = 150L)
+        val observations = listOf(
+            // Progressive animation: partial text then full text
+            FrameObservation(0L, "国产豪车", "国产豪车"),
+            FrameObservation(250L, "国产豪车的天花板", "国产豪车的天花板"),
+            // Single-frame OCR noise bridge
+            FrameObservation(500L, "的", "的"),
+            // Echo of full text right after
+            FrameObservation(750L, "国产豪车的天花板", "国产豪车的天花板"),
+            FrameObservation(1000L, "国产豪车的天花板", "国产豪车的天花板")
+        )
+
+        val cues = ChineseTextPostProcessor.consolidateFrameObservations(observations, config)
+        assertEquals(1, cues.size)
+        assertEquals("国产豪车的天花板", cues[0].text)
+        assertEquals(0L, cues[0].startMs)
+        assertEquals(1250L, cues[0].endMs)
+    }
+
+    @Test
+    fun masterPromptSupportsTtsOptimizationBudgetToggle() {
+        val cues = listOf(
+            SubtitleCue(id = "1", index = 1, startMs = 0L, endMs = 1000L, text = "今天天气很好"),
+            SubtitleCue(id = "2", index = 2, startMs = 1000L, endMs = 3500L, text = "国产豪车的天花板")
+        )
+        val ttsPrompt = MasterPromptBuilder.buildPrompt(
+            cues = cues,
+            genre = ShortGenrePreset.REVIEW_KNOWLEDGE,
+            customNote = "",
+            optimizeForTts = true
+        )
+        assertTrue(ttsPrompt.contains("TỐI ƯU LỒNG TIẾNG AI"))
+        assertTrue(ttsPrompt.contains("GIỚI HẠN THỜI LƯỢNG ĐỌC AI TỪNG CÂU"))
+        assertTrue(ttsPrompt.contains("[1] 1.0s"))
+        assertTrue(ttsPrompt.contains("[2] 2.5s"))
+        assertTrue(ttsPrompt.contains("[1] 今天天气很好"))
+
+        val standardPrompt = MasterPromptBuilder.buildPrompt(
+            cues = cues,
+            genre = ShortGenrePreset.REVIEW_KNOWLEDGE,
+            customNote = "",
+            optimizeForTts = false
+        )
+        assertFalse(standardPrompt.contains("GIỚI HẠN THỜI LƯỢNG ĐỌC AI TỪNG CÂU"))
+        assertTrue(standardPrompt.contains("[1] 今天天气很好"))
+    }
 }
+

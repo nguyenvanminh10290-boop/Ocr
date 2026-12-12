@@ -61,6 +61,7 @@ data class HanSubUiState(
     val frameTestError: String? = null,
     val selectedGenre: ShortGenrePreset = ShortGenrePreset.UNIVERSAL,
     val customTranslateNote: String = "",
+    val optimizeTranslateForTts: Boolean = true,
     val exportMode: SrtExportMode = SrtExportMode.CHINESE_ONLY,
     val snackbarMessage: String? = null,
     val savedProjects: List<SubtitleProjectEntity> = emptyList()
@@ -447,6 +448,10 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(customTranslateNote = note) }
     }
 
+    fun toggleOptimizeTranslateForTts(enabled: Boolean) {
+        _uiState.update { it.copy(optimizeTranslateForTts = enabled) }
+    }
+
     fun selectExportMode(mode: SrtExportMode) {
         _uiState.update { it.copy(exportMode = mode) }
     }
@@ -456,7 +461,8 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
         return MasterPromptBuilder.buildPrompt(
             cues = state.cues,
             genre = state.selectedGenre,
-            customNote = state.customTranslateNote
+            customNote = state.customTranslateNote,
+            optimizeForTts = state.optimizeTranslateForTts
         )
     }
 

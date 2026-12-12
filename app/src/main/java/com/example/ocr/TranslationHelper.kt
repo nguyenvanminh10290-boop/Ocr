@@ -3,6 +3,8 @@ package com.example.ocr
 import android.net.Uri
 import com.example.model.ShortGenrePreset
 import com.example.model.SubtitleCue
+import java.util.Locale
+import kotlin.math.roundToInt
 
 data class TranslationApplyResult(
     val updatedCues: List<SubtitleCue>,
@@ -13,11 +15,18 @@ data class TranslationApplyResult(
 object MasterPromptBuilder {
 
     private const val MAX_DIRECT_QUERY_URL_LENGTH = 3400
+    private const val VIETNAMESE_TTS_SYLLABLES_PER_SEC = 3.6
+
+    fun recommendedSyllableBudget(durationMs: Long): Int {
+        val sec = (durationMs.coerceAtLeast(400L) / 1000.0)
+        return (sec * VIETNAMESE_TTS_SYLLABLES_PER_SEC).roundToInt().coerceIn(3, 28)
+    }
 
     fun buildPrompt(
         cues: List<SubtitleCue>,
         genre: ShortGenrePreset,
-        customNote: String = ""
+        customNote: String = "",
+        optimizeForTts: Boolean = true
     ): String {
         val noteBlock = if (customNote.isNotBlank()) {
             "\nGHI CHÚ NGỮ CẢNH RIÊNG CỦA NGƯỜI DÙNG:\n- ${customNote.trim()}\n"
@@ -29,8 +38,19 @@ object MasterPromptBuilder {
             "[${cue.index}] ${cue.text.replace("\n", " ").trim()}"
         }
 
+        val timingBudgetBlock = if (optimizeForTts && cues.isNotEmpty()) {
+            cues.joinToString(" | ") { cue ->
+                val durMs = (cue.endMs - cue.startMs).coerceAtLeast(400L)
+                val secStr = String.format(Locale.US, "%.1f", durMs / 1000.0)
+                val maxSyllables = recommendedSyllableBudget(durMs)
+                "[${cue.index}] ${secStr}s (≤${maxSyllables} chữ)"
+            }
+        } else {
+            ""
+        }
+
         return buildString {
-            appendLine("Bạn là chuyên gia Vietsub cho video ngắn (TikTok, Douyin, Reels, YouTube Shorts).")
+            appendLine("Bạn là chuyên gia Vietsub & biên tập lời thoại lồng tiếng AI cho video ngắn (TikTok, Douyin, Reels, YouTube Shorts).")
             appendLine("Hãy dịch toàn bộ ${cues.size} dòng phụ đề tiếng Trung dưới đây sang tiếng Việt tự nhiên, chuẩn ngữ cảnh liền mạch của cả video.")
             appendLine()
             appendLine("PHONG CÁCH THỂ LOẠI (${genre.title}):")
@@ -43,6 +63,15 @@ object MasterPromptBuilder {
             appendLine("1. Dịch ĐẦY ĐỦ và ĐÚNG THỨ TỰ từ [1] đến [${cues.size}]. Tuyệt đối KHÔNG gộp dòng, KHÔNG tách dòng, KHÔNG bỏ sót bất kỳ số nào.")
             appendLine("2. Tự động suy luận và sửa ngầm các lỗi chính tả nhỏ do OCR tiếng Trung dựa vào ngữ cảnh câu trước và câu sau.")
             appendLine("3. Mỗi dòng kết quả BẮT BUỘC xuống dòng riêng theo định dạng `[số] Bản dịch tiếng Việt`, KHÔNG gộp nhiều số vào cùng một đoạn và KHÔNG viết lời chào/giải thích.")
+            if (optimizeForTts) {
+                appendLine("4. TỐI ƯU LỒNG TIẾNG AI (TTS): Tiếng Việt phát âm dài hơn tiếng Trung, hãy dịch THOÁT Ý, SÚC TÍCH, văn nói gãy gọn (cắt bỏ hư từ rườm rà như 'thì, là, mà, những, cái việc, thực sự là...') sao cho độ dài mỗi câu KHÔNG VƯỢT QUÁ số chữ/giây trong bảng giới hạn bên dưới để giọng AI không bị giãn hay đè lên câu sau.")
+                appendLine("5. KHÔNG chèn chú thích trong ngoặc (...), emoji hoặc số giây vào câu dịch để AI đọc trôi chảy.")
+            }
+            if (timingBudgetBlock.isNotBlank()) {
+                appendLine()
+                appendLine("GIỚI HẠN THỜI LƯỢNG ĐỌC AI TỪNG CÂU (CHỈ ĐỂ CÂN ĐỘ DÀI, TUYỆT ĐỐI KHÔNG IN LẠI):")
+                appendLine(timingBudgetBlock)
+            }
             appendLine()
             appendLine("PHỤ ĐỀ GỐC CẦN DỊCH:")
             append(linesBlock)

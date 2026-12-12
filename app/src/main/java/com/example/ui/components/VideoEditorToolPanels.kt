@@ -77,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.editor.CapCutTemplates
+import com.example.editor.CueSlotFitCalculator
 import com.example.editor.EditorCueItem
 import com.example.editor.EditorFontItem
 import com.example.editor.FontLibraryManager
@@ -526,7 +527,8 @@ fun VoiceAndSpeedPanel(
     onRetrySingleCue: (Int) -> Unit,
     onSynthesizeAllCues: () -> Unit,
     onCancelSynthesis: () -> Unit,
-    onPlayCueAudio: (Int) -> Unit
+    onPlayCueAudio: (Int) -> Unit,
+    onToggleAutoFitVoice: (Boolean) -> Unit
 ) {
     val selectedCue = uiState.selectedCue
     val activeScope = uiState.voiceApplyScope
@@ -646,6 +648,28 @@ fun VoiceAndSpeedPanel(
                             style = MaterialTheme.typography.labelSmall,
                             color = JadeSecondary
                         )
+                        if (selectedCue.audioDurationMs > 0L) {
+                            val cueFit = CueSlotFitCalculator.computeFitForCue(
+                                cues = uiState.cues,
+                                cueId = selectedCue.id,
+                                videoDurationMs = uiState.durationMs,
+                                videoSpeed = uiState.videoSpeed,
+                                autoFitVoiceToSlot = uiState.autoFitVoiceToSlot
+                            )
+                            val slotMs = cueFit?.availableSlotOutputMs ?: (selectedCue.endMs - selectedCue.startMs)
+                            val ttsSec = String.format(Locale.US, "%.1fs", selectedCue.audioDurationMs / 1000f)
+                            val slotSec = String.format(Locale.US, "%.1fs", slotMs / 1000f)
+                            val fitMsg = when {
+                                cueFit?.isHardTrimmed == true -> "TTS $ttsSec / Ô $slotSec • Tự tăng ${formatSpeedStr(cueFit.effectiveSpeed)}x & cắt nhẹ cuối"
+                                cueFit?.isAutoAccelerated == true -> "TTS $ttsSec / Ô $slotSec • Tự khớp ${formatSpeedStr(cueFit.effectiveSpeed)}x (không đẩy câu sau)"
+                                else -> "TTS $ttsSec / Ô $slotSec • Vừa khớp thời lượng"
+                            }
+                            Text(
+                                text = fitMsg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (cueFit?.isHardTrimmed == true) AmberLight else TextSecondary
+                            )
+                        }
                         val failed = selectedCue.dubbingState as? CueDubbingState.Failed
                         if (failed != null) {
                             Text(
@@ -801,6 +825,46 @@ fun VoiceAndSpeedPanel(
                         }
                     }
                 }
+            }
+        }
+
+        // Anti-cascade / auto-fit voice timing switch
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = if (uiState.autoFitVoiceToSlot) JadeContainer.copy(alpha = 0.45f) else StudioSurfaceElevated,
+            border = BorderStroke(1.dp, if (uiState.autoFitVoiceToSlot) JadeSecondary.copy(alpha = 0.6f) else StudioOutline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Tự khớp giọng theo khung câu (chống trôi & tràn video)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (uiState.autoFitVoiceToSlot) JadeSecondary else TextPrimary
+                    )
+                    Text(
+                        text = "Nếu câu tiếng Việt đọc dài hơn khung câu, tự tăng tốc vừa phải & chốt đúng giờ để không đẩy câu sau.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Switch(
+                    checked = uiState.autoFitVoiceToSlot,
+                    onCheckedChange = onToggleAutoFitVoice,
+                    colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = JadeSecondary),
+                    modifier = Modifier.testTag("editor_auto_fit_voice_switch")
+                )
             }
         }
 
@@ -1015,6 +1079,7 @@ fun AudioAndExportPanel(
     onOriginalVolumeChange: (Float) -> Unit,
     onDubbingVolumeChange: (Float) -> Unit,
     onToggleVoiceSync: (Boolean) -> Unit,
+    onToggleAutoFitVoice: (Boolean) -> Unit,
     onExportToMediaStore: () -> Unit,
     onExportToSaf: () -> Unit,
     onShareExportedVideo: () -> Unit,
@@ -1075,6 +1140,26 @@ fun AudioAndExportPanel(
                     Switch(
                         checked = uiState.voiceoverSyncEnabled,
                         onCheckedChange = onToggleVoiceSync,
+                        colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = JadeSecondary)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Tự khớp giọng vào khung câu (không tràn cuối video)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    )
+                    Switch(
+                        checked = uiState.autoFitVoiceToSlot,
+                        onCheckedChange = onToggleAutoFitVoice,
                         colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = JadeSecondary)
                     )
                 }
