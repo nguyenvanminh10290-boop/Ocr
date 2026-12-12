@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -190,7 +191,9 @@ fun TranslateMasterPromptSheet(
                     shape = RoundedCornerShape(10.dp),
                     color = if (optimizeForTts) JadeContainer.copy(alpha = 0.45f) else StudioSurface,
                     border = BorderStroke(1.dp, if (optimizeForTts) JadeSecondary.copy(alpha = 0.6f) else StudioOutline),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleOptimizeForTts(!optimizeForTts) }
                 ) {
                     Row(
                         modifier = Modifier
@@ -205,11 +208,27 @@ fun TranslateMasterPromptSheet(
                                 .padding(end = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                text = "Tối ưu lời dịch cho Lồng tiếng AI (TTS)",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (optimizeForTts) JadeSecondary else TextPrimary
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Tối ưu lời dịch cho Lồng tiếng AI (TTS)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (optimizeForTts) JadeSecondary else TextPrimary
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (optimizeForTts) JadeSecondary else StudioSurfaceElevated
+                                ) {
+                                    Text(
+                                        text = if (optimizeForTts) "BẬT" else "TẮT",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (optimizeForTts) ObsidianBg else TextMuted,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
                             Text(
                                 text = "Gửi kèm giới hạn giây & chữ từng câu để tiếng Việt ngắn gọn, không bị giãn đẩy câu sau.",
                                 style = MaterialTheme.typography.bodySmall,

@@ -350,8 +350,11 @@ fun CapCutMultiTrackTimeline(
     val textMeasurer = rememberTextMeasurer()
 
     val safeZoom = timelineZoomScale.coerceIn(0.75f, 4.0f)
+    val safeVideoSpeed = videoSpeed.coerceIn(0.5f, 2.0f)
     val dpPerSecond = 56f * safeZoom
     val pxPerMs = with(density) { dpPerSecond.dp.toPx() / 1000f }
+    // Stretch or compress every track in real output time so slowing video stretches subtitle slots visually
+    val effectivePxPerMs = pxPerMs / safeVideoSpeed
 
     val effectiveDurationMs = remember(durationMs, cues, customTexts) {
         maxOf(
@@ -361,13 +364,19 @@ fun CapCutMultiTrackTimeline(
             5_000L
         )
     }
+    val effectiveOutputDurationMs = remember(effectiveDurationMs, safeVideoSpeed) {
+        CueSlotFitCalculator.toOutputTimeMs(effectiveDurationMs, safeVideoSpeed).coerceAtLeast(5_000L)
+    }
+    val outputVideoDurationMs = remember(durationMs, safeVideoSpeed) {
+        CueSlotFitCalculator.toOutputTimeMs(durationMs.coerceAtLeast(0L), safeVideoSpeed)
+    }
 
-    val fitResultsById = remember(cues, durationMs, videoSpeed, autoFitVoiceToSlot) {
+    val fitResultsById = remember(cues, durationMs, safeVideoSpeed, autoFitVoiceToSlot) {
         CueSlotFitCalculator.computeSequenceFits(
             dubbedCues = cues,
             rawDurationsMs = cues.associate { it.id to it.audioDurationMs },
             videoDurationMs = durationMs,
-            videoSpeed = videoSpeed,
+            videoSpeed = safeVideoSpeed,
             autoFitVoiceToSlot = autoFitVoiceToSlot
         ).associateBy { it.cueId }
     }
@@ -376,10 +385,10 @@ fun CapCutMultiTrackTimeline(
     var isActiveCueDragging by remember { mutableStateOf(false) }
 
     // Scroll playhead smoothly WITHOUT recomposing CapCutMultiTrackTimeline on every frame
-    LaunchedEffect(playheadMsFlow, pxPerMs, effectiveDurationMs) {
+    LaunchedEffect(playheadMsFlow, effectivePxPerMs, effectiveDurationMs) {
         playheadMsFlow.collect { posMs ->
             if (!scrollState.isScrollInProgress && !isActiveCueDragging) {
-                val targetPx = (posMs.coerceIn(0L, effectiveDurationMs) * pxPerMs).roundToInt()
+                val targetPx = (posMs.coerceIn(0L, effectiveDurationMs) * effectivePxPerMs).roundToInt()
                 if (abs(scrollState.value - targetPx) > 2) {
                     isProgrammaticScroll = true
                     scrollState.scrollTo(targetPx)
@@ -390,12 +399,12 @@ fun CapCutMultiTrackTimeline(
     }
 
     // Scrub video playhead when user swipes the timeline
-    LaunchedEffect(scrollState, pxPerMs, effectiveDurationMs) {
+    LaunchedEffect(scrollState, effectivePxPerMs, effectiveDurationMs) {
         snapshotFlow { scrollState.value to scrollState.isScrollInProgress }
             .distinctUntilChanged()
             .collect { (scrollPx, inProgress) ->
-                if (inProgress && !isProgrammaticScroll && !isActiveCueDragging && pxPerMs > 0f) {
-                    val targetMs = (scrollPx / pxPerMs).roundToLong().coerceIn(0L, effectiveDurationMs)
+                if (inProgress && !isProgrammaticScroll && !isActiveCueDragging && effectivePxPerMs > 0f) {
+                    val targetMs = (scrollPx / effectivePxPerMs).roundToLong().coerceIn(0L, effectiveDurationMs)
                     onSeekTo(targetMs)
                 }
             }
@@ -419,7 +428,11 @@ fun CapCutMultiTrackTimeline(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Timeline CapCut (Kéo mép trắng hoặc thu phóng)",
+                        text = if (abs(safeVideoSpeed - 1.0f) > 0.02f) {
+                            "Timeline CapCut • Giãn ${formatTrackSpeed(safeVideoSpeed)}x"
+                        } else {
+                            "Timeline CapCut (Kéo mép trắng hoặc thu phóng)"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = TextPrimary,
                         maxLines = 1,
@@ -428,21 +441,24 @@ fun CapCutMultiTrackTimeline(
                     val selectedCue = cues.getOrNull(selectedCueIndex)
                     val selectedFit = selectedCue?.let { fitResultsById[it.id] }
                     val cueMetaText = if (selectedCue != null) {
-                        val slotSec = String.format(Locale.US, "%.1fs", (selectedCue.endMs - selectedCue.startMs) / 1000f)
+                        val outStartMs = CueSlotFitCalculator.toOutputTimeMs(selectedCue.startMs, safeVideoSpeed)
+                        val outEndMs = CueSlotFitCalculator.toOutputTimeMs(selectedCue.endMs, safeVideoSpeed)
+                        val slotSec = String.format(Locale.US, "%.1fs", (outEndMs - outStartMs) / 1000f)
                         val ttsSuffix = when {
                             selectedCue.audioDurationMs <= 0L -> ""
+                            selectedFit?.shouldSkipPastVideoEnd == true -> " • Vượt cuối video"
                             selectedFit?.isHardTrimmed == true -> " • TTS ${formatSec(selectedCue.audioDurationMs)} -> nén & cắt nhẹ"
                             selectedFit?.isAutoAccelerated == true -> " • TTS ${formatSec(selectedCue.audioDurationMs)} -> khớp ${formatTrackSpeed(selectedFit.effectiveSpeed)}x"
-                            else -> " • TTS ${formatSec(selectedCue.audioDurationMs)}"
+                            else -> " • TTS ${formatSec(selectedCue.audioDurationMs)} (Vừa)"
                         }
-                        "Câu #${selectedCue.index} ($slotSec): ${SrtFormatter.formatCompactTime(selectedCue.startMs)} → ${SrtFormatter.formatCompactTime(selectedCue.endMs)}$ttsSuffix"
+                        "Câu #${selectedCue.index} ($slotSec): ${SrtFormatter.formatCompactTime(outStartMs)} → ${SrtFormatter.formatCompactTime(outEndMs)}$ttsSuffix"
                     } else {
                         "Vuốt thanh timeline để tua từng khung"
                     }
                     Text(
                         text = cueMetaText,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                        color = if (selectedFit?.isHardTrimmed == true) AmberLight else TextMuted,
+                        color = if (selectedFit?.isHardTrimmed == true || selectedFit?.shouldSkipPastVideoEnd == true) AmberLight else TextMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -529,17 +545,26 @@ fun CapCutMultiTrackTimeline(
             ) {
                 val halfViewportDp = maxWidth / 2
                 val viewportWidthPx = with(density) { maxWidth.toPx() }
-                val timelineWidthDp = with(density) { (effectiveDurationMs * pxPerMs).toDp() }.coerceAtLeast(180.dp)
+                val timelineWidthDp = with(density) { (effectiveDurationMs * effectivePxPerMs).toDp() }.coerceAtLeast(180.dp)
                 val trackHeightTotal = if (customTexts.isNotEmpty()) 158.dp else 124.dp
 
                 // Only compose cues visible in current scroll viewport (+/- 2s buffer) + selected cue
-                val visibleWindowMs by remember(pxPerMs, viewportWidthPx, effectiveDurationMs) {
+                val visibleWindowMs by remember(effectivePxPerMs, viewportWidthPx, effectiveDurationMs) {
                     derivedStateOf {
                         val halfPx = viewportWidthPx / 2f
                         val scrollPx = scrollState.value.toFloat()
-                        val minMs = (((scrollPx - halfPx) / pxPerMs).toLong() - 2_000L).coerceAtLeast(0L)
-                        val maxMs = (((scrollPx + halfPx) / pxPerMs).toLong() + 2_000L).coerceAtMost(effectiveDurationMs)
+                        val minMs = (((scrollPx - halfPx) / effectivePxPerMs).toLong() - 2_000L).coerceAtLeast(0L)
+                        val maxMs = (((scrollPx + halfPx) / effectivePxPerMs).toLong() + 2_000L).coerceAtMost(effectiveDurationMs)
                         minMs..maxMs
+                    }
+                }
+                val visibleOutputWindowMs by remember(pxPerMs, viewportWidthPx, effectiveOutputDurationMs) {
+                    derivedStateOf {
+                        val halfPx = viewportWidthPx / 2f
+                        val scrollPx = scrollState.value.toFloat()
+                        val minOut = (((scrollPx - halfPx) / pxPerMs).toLong() - 2_000L).coerceAtLeast(0L)
+                        val maxOut = (((scrollPx + halfPx) / pxPerMs).toLong() + 2_000L).coerceAtMost(effectiveOutputDurationMs)
+                        minOut..maxOut
                     }
                 }
 
@@ -568,14 +593,14 @@ fun CapCutMultiTrackTimeline(
                                 .fillMaxHeight()
                         ) {
                             Column(modifier = Modifier.fillMaxSize()) {
-                                // Fast Canvas Time Ruler (draws ticks + labels ONLY inside visible viewport)
+                                // Fast Canvas Time Ruler in output-playback seconds
                                 Canvas(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(24.dp)
-                                        .pointerInput(effectiveDurationMs, pxPerMs) {
+                                        .pointerInput(effectiveDurationMs, effectivePxPerMs) {
                                             detectTapGestures { offset ->
-                                                val clickedMs = (offset.x / pxPerMs).roundToLong().coerceIn(0L, effectiveDurationMs)
+                                                val clickedMs = (offset.x / effectivePxPerMs).roundToLong().coerceIn(0L, effectiveDurationMs)
                                                 onSeekTo(clickedMs)
                                             }
                                         }
@@ -587,12 +612,12 @@ fun CapCutMultiTrackTimeline(
                                     }
                                     val minorStepMs = if (majorStepMs >= 2_000L) 1_000L else 500L
 
-                                    val startTick = ((visibleWindowMs.first / minorStepMs) * minorStepMs).coerceAtLeast(0L)
-                                    val endTick = visibleWindowMs.last.coerceAtMost(effectiveDurationMs)
-                                    var t = startTick
-                                    while (t <= endTick) {
-                                        val x = t * pxPerMs
-                                        val isMajor = t % majorStepMs == 0L
+                                    val startTick = ((visibleOutputWindowMs.first / minorStepMs) * minorStepMs).coerceAtLeast(0L)
+                                    val endTick = visibleOutputWindowMs.last.coerceAtMost(effectiveOutputDurationMs)
+                                    var tOut = startTick
+                                    while (tOut <= endTick) {
+                                        val x = tOut * pxPerMs
+                                        val isMajor = tOut % majorStepMs == 0L
                                         drawLine(
                                             color = if (isMajor) Color(0x99FFFFFF) else Color(0x44FFFFFF),
                                             start = Offset(x, size.height - if (isMajor) 10.dp.toPx() else 5.dp.toPx()),
@@ -601,7 +626,7 @@ fun CapCutMultiTrackTimeline(
                                         )
                                         if (isMajor) {
                                             val layout = textMeasurer.measure(
-                                                text = SrtFormatter.formatCompactTime(t),
+                                                text = SrtFormatter.formatCompactTime(tOut),
                                                 style = rulerLabelStyle
                                             )
                                             drawText(
@@ -609,7 +634,7 @@ fun CapCutMultiTrackTimeline(
                                                 topLeft = Offset(x + 2.dp.toPx(), 1.dp.toPx())
                                             )
                                         }
-                                        t += minorStepMs
+                                        tOut += minorStepMs
                                     }
                                 }
 
@@ -633,8 +658,13 @@ fun CapCutMultiTrackTimeline(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
+                                        val videoDurationSuffix = if (outputVideoDurationMs > 0L) {
+                                            " (${SrtFormatter.formatCompactTime(outputVideoDurationMs)})"
+                                        } else {
+                                            ""
+                                        }
                                         Text(
-                                            text = "V • Video gốc ${formatTrackSpeed(videoSpeed)}x",
+                                            text = "V • Video gốc ${formatTrackSpeed(safeVideoSpeed)}x$videoDurationSuffix",
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                             color = TextSecondary
                                         )
@@ -656,7 +686,7 @@ fun CapCutMultiTrackTimeline(
                                     }
                                 }
 
-                                // Track T: Large 58dp Subtitle + Voiceover Blocks with Viewport Culling & Jitter-Free Handles
+                                // Track T: Large 58dp Subtitle + Voiceover Blocks stretched with video speed
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -673,7 +703,7 @@ fun CapCutMultiTrackTimeline(
                                                 cue = cue,
                                                 cueListIndex = idx,
                                                 isSelected = isSelected,
-                                                pxPerMs = pxPerMs,
+                                                pxPerMs = effectivePxPerMs,
                                                 fitResult = fitResultsById[cue.id],
                                                 onSelectCue = onSelectCue,
                                                 onUpdateCueTiming = onUpdateCueTiming,
@@ -698,9 +728,9 @@ fun CapCutMultiTrackTimeline(
                                             if (!isCustomSelected && !intersects) return@forEach
 
                                             key(custom.id) {
-                                                val startDp = with(density) { (custom.startMs * pxPerMs).toDp() }
+                                                val startDp = with(density) { (custom.startMs * effectivePxPerMs).toDp() }
                                                 val widthDp = with(density) {
-                                                    ((custom.endMs - custom.startMs).coerceAtLeast(300L) * pxPerMs).toDp()
+                                                    ((custom.endMs - custom.startMs).coerceAtLeast(300L) * effectivePxPerMs).toDp()
                                                 }.coerceAtLeast(44.dp)
 
                                                 Box(
@@ -757,9 +787,10 @@ fun CapCutMultiTrackTimeline(
                 }
             }
 
-            // Quick Nudge Controls + Single Failed Retry Bar for Selected Cue
+            // Quick Nudge Controls + Single Failed Retry Bar for Selected Cue (displays output times)
             val selectedCue = cues.getOrNull(selectedCueIndex)
             if (selectedCue != null) {
+                val nudgeSourceStepMs = CueSlotFitCalculator.toSourceTimeMs(100L, safeVideoSpeed).coerceAtLeast(50L)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -769,15 +800,15 @@ fun CapCutMultiTrackTimeline(
                 ) {
                     CueTimingNudgePill(
                         label = "Đầu",
-                        timeMs = selectedCue.startMs,
-                        onMinus = { onUpdateCueTiming(selectedCueIndex, selectedCue.startMs - 100L, selectedCue.endMs) },
-                        onPlus = { onUpdateCueTiming(selectedCueIndex, selectedCue.startMs + 100L, selectedCue.endMs) }
+                        timeMs = CueSlotFitCalculator.toOutputTimeMs(selectedCue.startMs, safeVideoSpeed),
+                        onMinus = { onUpdateCueTiming(selectedCueIndex, selectedCue.startMs - nudgeSourceStepMs, selectedCue.endMs) },
+                        onPlus = { onUpdateCueTiming(selectedCueIndex, selectedCue.startMs + nudgeSourceStepMs, selectedCue.endMs) }
                     )
                     CueTimingNudgePill(
                         label = "Cuối",
-                        timeMs = selectedCue.endMs,
-                        onMinus = { onUpdateCueTiming(selectedCueIndex, selectedCue.startMs, selectedCue.endMs - 100L) },
-                        onPlus = { onUpdateCueTiming(selectedCueIndex, selectedCue.startMs, selectedCue.endMs + 100L) }
+                        timeMs = CueSlotFitCalculator.toOutputTimeMs(selectedCue.endMs, safeVideoSpeed),
+                        onMinus = { onUpdateCueTiming(selectedCueIndex, selectedCue.startMs, selectedCue.endMs - nudgeSourceStepMs) },
+                        onPlus = { onUpdateCueTiming(selectedCueIndex, selectedCue.startMs, selectedCue.endMs + nudgeSourceStepMs) }
                     )
 
                     if (selectedCue.dubbingState is CueDubbingState.Failed) {
@@ -871,7 +902,7 @@ private fun TimelineCueBlock(
                 .fillMaxSize()
                 .padding(horizontal = if (isSelected) 20.dp else 6.dp, vertical = 4.dp)
                 .then(if (!isSelected) Modifier.clickable { onSelectCue(cueListIndex) } else Modifier),
-            verticalArrangement = Arrangement.Center
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -898,11 +929,22 @@ private fun TimelineCueBlock(
                     color = Color.White.copy(alpha = 0.9f),
                     maxLines = 1
                 )
-                if (fitResult != null && cue.audioDurationMs > 0L && (fitResult.isAutoAccelerated || fitResult.isHardTrimmed)) {
+                if (fitResult != null && cue.audioDurationMs > 0L) {
+                    val statusBadge = when {
+                        fitResult.shouldSkipPastVideoEnd -> "Hết"
+                        fitResult.isHardTrimmed -> "Cắt"
+                        fitResult.isAutoAccelerated -> "${formatTrackSpeed(fitResult.effectiveSpeed)}x"
+                        else -> "Vừa"
+                    }
+                    val statusColor = when {
+                        fitResult.shouldSkipPastVideoEnd || fitResult.isHardTrimmed -> Color(0xFFFFCDD2)
+                        fitResult.isAutoAccelerated -> Color(0xFFFFF3CD)
+                        else -> JadeSecondary
+                    }
                     Text(
-                        text = if (fitResult.isHardTrimmed) "Cắt" else "${formatTrackSpeed(fitResult.effectiveSpeed)}x",
+                        text = statusBadge,
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
-                        color = if (fitResult.isHardTrimmed) Color(0xFFFFCDD2) else Color(0xFFFFF3CD),
+                        color = statusColor,
                         maxLines = 1
                     )
                 }
@@ -918,6 +960,33 @@ private fun TimelineCueBlock(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+
+            // Visual TTS audio duration fill meter relative to slot capacity
+            if (fitResult != null && cue.audioDurationMs > 0L && fitResult.availableSlotOutputMs > 0L) {
+                val rawAtBaseMs = (cue.audioDurationMs.toFloat() / fitResult.baseSpeed.coerceAtLeast(0.5f))
+                val fillRatio = (rawAtBaseMs / fitResult.availableSlotOutputMs.toFloat()).coerceIn(0.12f, 1.0f)
+                val barColor = when {
+                    fitResult.shouldSkipPastVideoEnd || fitResult.isHardTrimmed -> RoseError
+                    fitResult.isAutoAccelerated -> AmberLight
+                    else -> JadeSecondary
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.5.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.Black.copy(alpha = 0.28f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fillRatio)
+                            .fillMaxHeight()
+                            .background(barColor)
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.height(3.5.dp))
+            }
         }
 
         if (isSelected) {

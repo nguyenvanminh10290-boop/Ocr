@@ -17,15 +17,51 @@ data class CueVoiceFitResult(
     val shouldSkipPastVideoEnd: Boolean
 )
 
+data class VoiceSequenceFitSummary(
+    val totalDubbedCount: Int,
+    val naturalFitCount: Int,
+    val autoAcceleratedCount: Int,
+    val hardTrimmedCount: Int,
+    val skippedPastEndCount: Int
+) {
+    val crowdedCount: Int
+        get() = autoAcceleratedCount + hardTrimmedCount + skippedPastEndCount
+}
+
 /**
  * Computes non-overlapping dubbing playback speed and optional end-clipping so
  * Vietnamese TTS never cascades/pushes subsequent cues or overflows past video end.
  */
 object CueSlotFitCalculator {
 
-    const val MIN_GAP_BEFORE_NEXT_CUE_MS = 25L
+    const val MIN_GAP_BEFORE_NEXT_CUE_MS = 40L
     const val MAX_AUTO_FIT_SPEED = 1.85f
     const val MIN_CLIP_MS = 120L
+
+    fun toOutputTimeMs(sourceMs: Long, videoSpeed: Float): Long {
+        val safeSpeed = videoSpeed.coerceIn(0.5f, 2.0f)
+        return (sourceMs.coerceAtLeast(0L).toDouble() / safeSpeed.toDouble()).roundToLong()
+    }
+
+    fun toSourceTimeMs(outputMs: Long, videoSpeed: Float): Long {
+        val safeSpeed = videoSpeed.coerceIn(0.5f, 2.0f)
+        return (outputMs.coerceAtLeast(0L).toDouble() * safeSpeed.toDouble()).roundToLong()
+    }
+
+    fun summarizeFits(fits: List<CueVoiceFitResult>): VoiceSequenceFitSummary {
+        val withAudio = fits.filter { it.rawAudioDurationMs > 0L }
+        val skipped = withAudio.count { it.shouldSkipPastVideoEnd }
+        val trimmed = withAudio.count { !it.shouldSkipPastVideoEnd && it.isHardTrimmed }
+        val accelerated = withAudio.count { !it.shouldSkipPastVideoEnd && !it.isHardTrimmed && it.isAutoAccelerated }
+        val natural = withAudio.count { !it.shouldSkipPastVideoEnd && !it.isHardTrimmed && !it.isAutoAccelerated }
+        return VoiceSequenceFitSummary(
+            totalDubbedCount = withAudio.size,
+            naturalFitCount = natural,
+            autoAcceleratedCount = accelerated,
+            hardTrimmedCount = trimmed,
+            skippedPastEndCount = skipped
+        )
+    }
 
     fun computeSequenceFits(
         dubbedCues: List<EditorCueItem>,

@@ -57,7 +57,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.editor.CapCutTemplates
+import com.example.editor.CueSlotFitCalculator
 import com.example.editor.CustomTextItem
+import com.example.editor.EditorCueItem
 import com.example.editor.SubtitlePosition
 import com.example.ocr.SrtFormatter
 import com.example.ui.VideoEditorUiState
@@ -424,9 +426,25 @@ fun BlurAndCustomTextPanel(
 fun VideoTransformPanel(
     videoSpeed: Float,
     isMirrored: Boolean,
+    cues: List<EditorCueItem>,
+    durationMs: Long,
+    autoFitVoiceToSlot: Boolean,
     onVideoSpeedChange: (Float) -> Unit,
     onToggleMirror: () -> Unit
 ) {
+    val safeSpeed = videoSpeed.coerceIn(0.5f, 2.0f)
+    val stretchPercent = ((1f / safeSpeed) * 100f).roundToInt()
+    val fitSummary = remember(cues, durationMs, safeSpeed, autoFitVoiceToSlot) {
+        val fits = CueSlotFitCalculator.computeSequenceFits(
+            dubbedCues = cues,
+            rawDurationsMs = cues.associate { it.id to it.audioDurationMs },
+            videoDurationMs = durationMs,
+            videoSpeed = safeSpeed,
+            autoFitVoiceToSlot = autoFitVoiceToSlot
+        )
+        CueSlotFitCalculator.summarizeFits(fits)
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // Original Video Speed Control
         Surface(
@@ -449,7 +467,11 @@ fun VideoTransformPanel(
                         Text("Tốc độ video gốc", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
                     }
                     Text(
-                        text = "${formatSpeedText(videoSpeed)}x",
+                        text = if (abs(safeSpeed - 1.0f) > 0.02f) {
+                            "${formatSpeedText(safeSpeed)}x (Giãn $stretchPercent%)"
+                        } else {
+                            "${formatSpeedText(safeSpeed)}x"
+                        },
                         style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                         color = AmberLight,
                         modifier = Modifier.testTag("editor_video_speed_value")
@@ -457,10 +479,67 @@ fun VideoTransformPanel(
                 }
 
                 Text(
-                    text = "Phụ đề và giọng lồng tiếng AI sẽ tự động đồng bộ theo tốc độ video khi xem trước và khi xuất MP4.",
+                    text = "Chậm lại (<1.0x) sẽ tự động giãn đều timeline phụ đề giúp tiếng Việt đọc thư thả, giảm hẳn tình trạng dồn lên nhau.",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextMuted
                 )
+
+                // Live sync & anti-crowding summary card
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (fitSummary.totalDubbedCount > 0 && fitSummary.crowdedCount == 0) {
+                        JadeContainer.copy(alpha = 0.5f)
+                    } else {
+                        ObsidianBg.copy(alpha = 0.65f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (fitSummary.totalDubbedCount > 0 && fitSummary.crowdedCount == 0) JadeSecondary.copy(alpha = 0.6f) else StudioOutline
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("editor_speed_sync_summary_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val origOut = SrtFormatter.formatCompactTime(durationMs.coerceAtLeast(0L))
+                        val stretchedOut = SrtFormatter.formatCompactTime(
+                            CueSlotFitCalculator.toOutputTimeMs(durationMs.coerceAtLeast(0L), safeSpeed)
+                        )
+                        Text(
+                            text = "Đồng bộ phụ đề & giảm đọc dồn",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = JadeSecondary
+                        )
+                        if (durationMs > 0L) {
+                            Text(
+                                text = "Thời lượng hiển thị: $origOut → $stretchedOut (${cues.size} câu phụ đề giãn theo)",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = TextPrimary
+                            )
+                        }
+                        if (fitSummary.totalDubbedCount > 0) {
+                            val crowdMsg = if (fitSummary.crowdedCount == 0) {
+                                "${fitSummary.naturalFitCount}/${fitSummary.totalDubbedCount} câu đọc vừa tự nhiên • Không còn dồn giọng"
+                            } else {
+                                "${fitSummary.naturalFitCount}/${fitSummary.totalDubbedCount} câu vừa tự nhiên • Còn ${fitSummary.crowdedCount} câu dài (nên giảm tốc video hoặc chọn prompt TTS ngắn)"
+                            }
+                            Text(
+                                text = crowdMsg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (fitSummary.crowdedCount == 0) JadeSecondary else AmberLight
+                            )
+                        } else {
+                            Text(
+                                text = "Khi giảm tốc độ (vd 0.75x - 0.85x), khoảng trống mỗi câu trên timeline sẽ nới rộng tương ứng.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                }
 
                 Slider(
                     value = videoSpeed,

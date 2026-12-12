@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -73,11 +74,16 @@ data class HanSubUiState(
 class HanSubViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val database = HanSubDatabase.getInstance(appContext)
     private val repository = SubtitleProjectRepository(database.projectDao())
     private val ocrEngine = ChineseOcrEngine()
 
-    private val _uiState = MutableStateFlow(HanSubUiState())
+    private val _uiState = MutableStateFlow(
+        HanSubUiState(
+            optimizeTranslateForTts = prefs.getBoolean(KEY_OPTIMIZE_TRANSLATE_TTS, true)
+        )
+    )
     val uiState: StateFlow<HanSubUiState> = _uiState.asStateFlow()
 
     val player: ExoPlayer = ExoPlayer.Builder(appContext).build()
@@ -449,6 +455,7 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleOptimizeTranslateForTts(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_OPTIMIZE_TRANSLATE_TTS, enabled).apply()
         _uiState.update { it.copy(optimizeTranslateForTts = enabled) }
     }
 
@@ -614,5 +621,10 @@ class HanSubViewModel(application: Application) : AndroidViewModel(application) 
         scanJob?.cancel()
         positionSyncJob?.cancel()
         player.release()
+    }
+
+    private companion object {
+        const val PREFS_NAME = "hansub_prefs"
+        const val KEY_OPTIMIZE_TRANSLATE_TTS = "optimize_translate_for_tts"
     }
 }

@@ -84,6 +84,7 @@ import androidx.media3.common.Player
 import kotlinx.coroutines.flow.StateFlow
 import androidx.media3.ui.compose.ContentFrame
 import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
+import com.example.editor.CueSlotFitCalculator
 import com.example.editor.CustomTextItem
 import com.example.editor.EditorFontItem
 import com.example.editor.EditorToolTab
@@ -752,6 +753,7 @@ private fun EditorStageAndTimelineSection(
             EditorTransportBar(
                 playheadMsFlow = playheadMsFlow,
                 durationMs = uiState.durationMs,
+                videoSpeed = uiState.videoSpeed,
                 isPlaying = uiState.isPlaying,
                 synthesizedCueCount = uiState.synthesizedCueCount,
                 totalCueCount = uiState.cues.size,
@@ -835,6 +837,7 @@ private fun StageLiveDynamicOverlays(
 private fun EditorTransportBar(
     playheadMsFlow: StateFlow<Long>,
     durationMs: Long,
+    videoSpeed: Float,
     isPlaying: Boolean,
     synthesizedCueCount: Int,
     totalCueCount: Int,
@@ -845,6 +848,9 @@ private fun EditorTransportBar(
 ) {
     val livePosMs by playheadMsFlow.collectAsStateWithLifecycle()
     val safeDuration = durationMs.coerceAtLeast(1L)
+    val safeSpeed = videoSpeed.coerceIn(0.5f, 2.0f)
+    val outPosMs = CueSlotFitCalculator.toOutputTimeMs(livePosMs, safeSpeed)
+    val outDurationMs = CueSlotFitCalculator.toOutputTimeMs(durationMs, safeSpeed)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -870,11 +876,30 @@ private fun EditorTransportBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "${SrtFormatter.formatCompactTime(livePosMs)} / ${SrtFormatter.formatCompactTime(durationMs)}",
-                style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
-                color = TextSecondary
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "${SrtFormatter.formatCompactTime(outPosMs)} / ${SrtFormatter.formatCompactTime(outDurationMs)}",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = TextSecondary
+                )
+                if (abs(safeSpeed - 1.0f) > 0.02f) {
+                    val speedStr = String.format(Locale.US, "%.2f", safeSpeed).trimEnd('0').trimEnd('.')
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = AmberContainer
+                    ) {
+                        Text(
+                            text = "${speedStr}x",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = AmberLight,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1157,6 +1182,9 @@ private fun ActiveEditorToolContent(
             VideoTransformPanel(
                 videoSpeed = uiState.videoSpeed,
                 isMirrored = uiState.isMirrored,
+                cues = uiState.cues,
+                durationMs = uiState.durationMs,
+                autoFitVoiceToSlot = uiState.autoFitVoiceToSlot,
                 onVideoSpeedChange = onVideoSpeedChange,
                 onToggleMirror = onToggleMirror
             )

@@ -1083,6 +1083,8 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
         },
         onUpdateVideoPlaybackSpeed = { speed ->
             videoPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 2.0f))
+            lastSyncedCueId = null
+            lastSyncedDeadlineSourceMs = Long.MAX_VALUE
         }
     )
 
@@ -1159,10 +1161,13 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
                                 } else {
                                     val audioSrc = activeCue.localAudioPath ?: activeCue.audioUrl
                                     if (audioSrc != null) {
-                                        val effectiveBaseSpeed = fit?.effectiveSpeed ?: activeCue.speechSpeed
-                                        val previewSpeed = (effectiveBaseSpeed * state.videoSpeed).coerceIn(0.6f, 2.0f)
-                                        val slotOutputMs = fit?.availableSlotOutputMs ?: (activeCue.endMs - activeCue.startMs)
-                                        val deadlineSourceMs = activeCue.startMs + (slotOutputMs * state.videoSpeed).roundToLong()
+                                        // Dubbing ExoPlayer plays in real wall-clock output time, matching CueSlotFitCalculator.effectiveSpeed
+                                        val previewSpeed = (fit?.effectiveSpeed ?: activeCue.speechSpeed).coerceIn(0.6f, 2.0f)
+                                        val slotOutputMs = fit?.availableSlotOutputMs ?: CueSlotFitCalculator.toOutputTimeMs(
+                                            (activeCue.endMs - activeCue.startMs).coerceAtLeast(CueSlotFitCalculator.MIN_CLIP_MS),
+                                            state.videoSpeed
+                                        )
+                                        val deadlineSourceMs = activeCue.startMs + CueSlotFitCalculator.toSourceTimeMs(slotOutputMs, state.videoSpeed)
                                         lastSyncedDeadlineSourceMs = if (state.autoFitVoiceToSlot) {
                                             minOf(deadlineSourceMs, state.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE)
                                         } else {
@@ -1171,8 +1176,10 @@ class VideoEditorViewModel(application: Application) : AndroidViewModel(applicat
                                         playDubbingClipInternal(audioSrc, previewSpeed)
                                     }
                                 }
-                            } else if (activeCue == null) {
-                                lastSyncedCueId = null
+                            } else {
+                                if (activeCue == null) {
+                                    lastSyncedCueId = null
+                                }
                                 if (dubbingPlayer.isPlaying && pos >= lastSyncedDeadlineSourceMs) {
                                     dubbingPlayer.pause()
                                 }

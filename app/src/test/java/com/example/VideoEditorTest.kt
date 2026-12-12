@@ -448,4 +448,46 @@ class VideoEditorTest {
             coordinator.release()
         }
     }
+
+    @Test
+    fun slowingVideoSpeedStretchesOutputTimelineAndEliminatesVoiceCrowding() {
+        assertEquals(20_000L, CueSlotFitCalculator.toOutputTimeMs(10_000L, 0.5f))
+        assertEquals(13_333L, CueSlotFitCalculator.toOutputTimeMs(10_000L, 0.75f))
+        assertEquals(10_000L, CueSlotFitCalculator.toSourceTimeMs(20_000L, 0.5f))
+
+        val cues = listOf(
+            EditorCueItem(id = "c1", index = 1, startMs = 0L, endMs = 1500L, sourceText = "一", subtitleText = "Câu một", speechSpeed = 1.0f),
+            EditorCueItem(id = "c2", index = 2, startMs = 1500L, endMs = 3000L, sourceText = "二", subtitleText = "Câu hai", speechSpeed = 1.0f)
+        )
+        val rawDurations = mapOf(
+            "c1" to 2600L, // Overflows 1500ms at 1.0x, but fits comfortably in 3000ms at 0.5x!
+            "c2" to 2800L
+        )
+
+        val normalSummary = CueSlotFitCalculator.summarizeFits(
+            CueSlotFitCalculator.computeSequenceFits(
+                dubbedCues = cues,
+                rawDurationsMs = rawDurations,
+                videoDurationMs = 3000L,
+                videoSpeed = 1.0f,
+                autoFitVoiceToSlot = true
+            )
+        )
+        assertEquals(2, normalSummary.totalDubbedCount)
+        assertEquals(2, normalSummary.crowdedCount)
+        assertEquals(0, normalSummary.naturalFitCount)
+
+        val slowedSummary = CueSlotFitCalculator.summarizeFits(
+            CueSlotFitCalculator.computeSequenceFits(
+                dubbedCues = cues,
+                rawDurationsMs = rawDurations,
+                videoDurationMs = 3000L,
+                videoSpeed = 0.5f,
+                autoFitVoiceToSlot = true
+            )
+        )
+        assertEquals(2, slowedSummary.totalDubbedCount)
+        assertEquals(0, slowedSummary.crowdedCount)
+        assertEquals(2, slowedSummary.naturalFitCount)
+    }
 }

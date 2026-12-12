@@ -9,6 +9,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -74,6 +75,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -1063,6 +1066,8 @@ private fun CompactStudioWorkspace(
                     CuesSectionHeader(
                         cueCount = uiState.cues.size,
                         hasVietnamese = uiState.hasVietnameseTranslation,
+                        optimizeTranslateForTts = uiState.optimizeTranslateForTts,
+                        onToggleOptimizeForTts = viewModel::toggleOptimizeTranslateForTts,
                         onOpenTranslate = onOpenTranslate,
                         onOpenCapCutEditor = onOpenCapCutEditor
                     )
@@ -1163,6 +1168,8 @@ private fun WideStudioWorkspace(
             CuesSectionHeader(
                 cueCount = uiState.cues.size,
                 hasVietnamese = uiState.hasVietnameseTranslation,
+                optimizeTranslateForTts = uiState.optimizeTranslateForTts,
+                onToggleOptimizeForTts = viewModel::toggleOptimizeTranslateForTts,
                 onOpenTranslate = onOpenTranslate,
                 onOpenCapCutEditor = onOpenCapCutEditor
             )
@@ -1378,6 +1385,8 @@ private fun OcrScanControlCard(
 private fun CuesSectionHeader(
     cueCount: Int,
     hasVietnamese: Boolean,
+    optimizeTranslateForTts: Boolean,
+    onToggleOptimizeForTts: (Boolean) -> Unit,
     onOpenTranslate: () -> Unit,
     onOpenCapCutEditor: () -> Unit
 ) {
@@ -1406,6 +1415,75 @@ private fun CuesSectionHeader(
                     style = MaterialTheme.typography.labelMedium,
                     color = JadeSecondary,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        // Prominent ON/OFF switch for TTS-optimized AI translation prompt
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = if (optimizeTranslateForTts) JadeContainer.copy(alpha = 0.45f) else StudioSurface,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (optimizeTranslateForTts) JadeSecondary.copy(alpha = 0.65f) else StudioOutline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(MaterialTheme.shapes.medium)
+                .clickable { onToggleOptimizeForTts(!optimizeTranslateForTts) }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Prompt tối ưu TTS (chống giãn giọng)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (optimizeTranslateForTts) JadeSecondary else TextPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (optimizeTranslateForTts) JadeSecondary else StudioSurfaceElevated
+                        ) {
+                            Text(
+                                text = if (optimizeTranslateForTts) "BẬT" else "TẮT",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (optimizeTranslateForTts) ObsidianBg else TextMuted,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (optimizeTranslateForTts) {
+                            "AI tự rút gọn lời dịch vừa khung giây từng câu để đọc không bị dồn"
+                        } else {
+                            "Dịch tự nhiên theo ngữ cảnh, không ép giới hạn chữ cho TTS"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Switch(
+                    checked = optimizeTranslateForTts,
+                    onCheckedChange = onToggleOptimizeForTts,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = ObsidianBg,
+                        checkedTrackColor = JadeSecondary
+                    ),
+                    modifier = Modifier.testTag("studio_toggle_tts_optimize_prompt")
                 )
             }
         }

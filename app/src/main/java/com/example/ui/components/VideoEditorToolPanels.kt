@@ -228,6 +228,7 @@ fun SubtitlePositionPanel(
             CueNavigationHeader(
                 cues = uiState.cues,
                 selectedIndex = uiState.selectedCueIndex,
+                videoSpeed = uiState.videoSpeed,
                 onSelectCue = onSelectCue
             )
             OutlinedTextField(
@@ -617,6 +618,7 @@ fun VoiceAndSpeedPanel(
             CueNavigationHeader(
                 cues = uiState.cues,
                 selectedIndex = uiState.selectedCueIndex,
+                videoSpeed = uiState.videoSpeed,
                 onSelectCue = onSelectCue
             )
 
@@ -1299,9 +1301,12 @@ fun AudioAndExportPanel(
 private fun CueNavigationHeader(
     cues: List<EditorCueItem>,
     selectedIndex: Int,
+    videoSpeed: Float = 1.0f,
     onSelectCue: (Int) -> Unit
 ) {
     val current = cues.getOrNull(selectedIndex) ?: return
+    val outStart = CueSlotFitCalculator.toOutputTimeMs(current.startMs, videoSpeed)
+    val outEnd = CueSlotFitCalculator.toOutputTimeMs(current.endMs, videoSpeed)
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -1322,7 +1327,7 @@ private fun CueNavigationHeader(
                 color = AmberLight
             )
             Text(
-                text = "${SrtFormatter.formatCompactTime(current.startMs)} → ${SrtFormatter.formatCompactTime(current.endMs)}",
+                text = "${SrtFormatter.formatCompactTime(outStart)} → ${SrtFormatter.formatCompactTime(outEnd)}",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                 color = TextMuted
             )
